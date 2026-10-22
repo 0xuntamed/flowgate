@@ -11,10 +11,10 @@ import (
 
 // chatRequest is the part of an OpenAI chat request the mock reads.
 type chatRequest struct {
-	Model               string        `json:"model"`
-	Messages            []chatMessage `json:"messages"`
-	Stream              bool          `json:"stream"`
-	StreamOptions       *struct {
+	Model         string        `json:"model"`
+	Messages      []chatMessage `json:"messages"`
+	Stream        bool          `json:"stream"`
+	StreamOptions *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
 	MaxTokens           *int `json:"max_tokens"`
@@ -73,7 +73,9 @@ func (r chatRequest) maxTokens() (int, error) {
 	return *n, nil
 }
 
-func (r chatRequest) includeUsage() bool { return r.StreamOptions != nil && r.StreamOptions.IncludeUsage }
+func (r chatRequest) includeUsage() bool {
+	return r.StreamOptions != nil && r.StreamOptions.IncludeUsage
+}
 
 func (r chatRequest) completionOverride() int {
 	if r.Mock == nil {

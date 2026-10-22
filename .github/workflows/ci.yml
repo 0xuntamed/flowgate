@@ -1,0 +1,64 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
+  test:
+    runs-on: ubuntu-latest
+    env:
+      FLOWGATE_REQUIRE_DOCKER: "1" # Postgres tests must run here, never skip
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Test with the race detector (includes the purity check)
+        run: go test -race -count=1 ./...
+      - name: Coverage gate for sched and limiter (NFR-13)
+        run: bash scripts/covergate.sh 90 ./internal/sched ./internal/limiter
+
+  test-windows:
+    runs-on: windows-latest
+    env:
+      FLOWGATE_SKIP_DOCKER: "1" # Windows runners only run Windows containers
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: gcc --version
+      - run: go test -race -count=1 ./...
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: docker compose up -d --build --wait
+      - run: go test -tags smoke -count=1 ./internal/smoketest
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
