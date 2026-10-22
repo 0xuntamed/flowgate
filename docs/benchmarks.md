@@ -120,3 +120,59 @@ bin/loadgen -url http://127.0.0.1:18080 -model chat-large -concurrency 1000 -dur
 ```bash
 go test -count=1 -run TestClientDisconnectCancelsUpstream -v ./internal/edge
 ```
+
+## Phase 2
+
+### Ledger loss on a hard kill (T2-16)
+
+**Setup:** the real gateway binary runs against Postgres (testcontainers) and an in-process mock (5 tokens at 1,000 tok/s). Workers stream requests for 3 s plus a random 0 to 1 s, so the kill lands at any point of the flush cycle. Then the process is killed with no graceful shutdown. Each request the client saw complete (`[DONE]`) is looked up in `request_record`.
+
+**Settings:** `FLOWGATE_LEDGER_FLUSH_EVERY` is 1 s and the batch is 500 rows (the defaults).
+
+| Date | Workers | Completed | Rows written | Lost | Oldest lost request finished before the kill |
+|---|---|---|---|---|---|
+| 2026-10-22 | 1 | 679 | 506 | 173 (25.5%) | **1.027 s** |
+| 2026-10-22 | 1 | 590 | 471 | 119 (20.2%) | 714 ms |
+| 2026-10-22 | 1 | 514 | 456 | 58 (11.3%) | 363 ms |
+| 2026-10-22 | 1 | 534 | 481 | 53 (9.9%) | 310 ms |
+| 2026-10-22 | 16 | 8,959 | 8,673 | 286 (3.2%) | 113 ms |
+| 2026-10-22 | 16 | 9,284 | 8,883 | 401 (4.3%) | 149 ms |
+| 2026-10-22 | 16 | 7,290 | 7,103 | 187 (2.6%) | 70 ms |
+
+**The documented loss window:** a hard kill loses the rows of requests that finished in the last flush interval: **at most 1 s plus one insert** (1.027 s measured). Under load the window is shorter, because 500-row batches fill before the 1 s timer fires; at about 2,500 requests/s that's 70 to 150 ms. A graceful stop (SIGTERM) loses nothing; that variant runs in CI on Linux. Phase 7 closes the window with the local spool (FR-LED-05).
+
+**Command** (Docker needed; `CRASH_WORKERS` sets the load):
+
+```bash
+CRASH_WORKERS=1 go test -tags crash -count=1 -v -run TestKillLosesOnlyTheFlushWindow ./internal/crashtest
+```
+
+### Key revocation (T2-03, FR-TEN-02)
+
+**Result:** a key revoked straight in Postgres stopped working **1.99 s** later, with the default 2 s directory reload. The limit is 5 s. A revocation through the admin API applies at once on the instance that served it, because admin writes reload the directory.
+
+**Command:**
+
+```bash
+go test -count=1 -run TestRevocationReachesTheLoader -v ./internal/tenant
+```
+
+### Overhead with auth and the ledger (NFR-01, NFR-04)
+
+**Setup:** the Phase 1 setup at 100 streams (mock with 50 ms to first token and 50 tok/s, 60 s measured). The Phase 2 gateway (commit `2eb1ff1`) authenticates, writes ledger rows to the Compose Postgres, and computes cost. To separate the gateway's cost from machine noise, the Phase 1 gateway (`df433aa`) ran under the same conditions, alternating with Phase 2. Docker Desktop with Postgres was running for all four runs.
+
+| Run | Gateway | TTFT p50 | TTFT p99 | Overhead p50 | Overhead p99 | Chunk forward p99 |
+|---|---|---|---|---|---|---|
+| 1 | Phase 1 | 51.3 ms | 60.8 ms | 0.065 ms | 1.21 ms | 0.92 ms |
+| 1 | Phase 2 | 51.3 ms | 58.0 ms | 0.068 ms | 1.29 ms | 0.92 ms |
+| 2 | Phase 1 | 51.3 ms | 56.2 ms | 0.067 ms | 1.23 ms | 0.93 ms |
+| 2 | Phase 2 | 51.5 ms | 95.7 ms | 0.064 ms | 1.26 ms | 0.94 ms |
+
+**Reading the results:**
+
+- **Phase 2 adds about 0.05 ms at overhead p99.** NFR-01 (under 5 ms) and NFR-04 (under 1 ms) still hold at 100 streams.
+- **The client-side TTFT p99 is noise.** It moves between 56 and 96 ms for the same binary, so it can't be attributed.
+- **These runs are noisier than Phase 1's.** Gateway-side numbers are higher than in the Phase 1 section (0.74 ms overhead p99) because Docker Desktop shares the 4 cores.
+- **Ledger load:** 6,215 rows were written in 65 flushes, 23 ms each on average, with no flush errors and no waits for buffer room.
+
+**Commands:** as in Phase 1, with `-api-key <tenant key>` on the gateway run. Each gateway run has its own tenant, created through the admin API.

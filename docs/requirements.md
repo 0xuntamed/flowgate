@@ -269,7 +269,7 @@ stateDiagram-v2
 | `Rejected_Auth` | 401 | No ledger row (FR-LED-01). |
 | `Rejected_Invalid` | 400, 404, 413 | Bad body, unknown alias, alias not allowed for the tenant (FR-TEN-05), body too large (FR-EDG-12). |
 | `Rejected_Quota` | 429 | Bucket empty (with `Retry-After`), `daily_quota_exceeded`, `request_exceeds_quota_capacity` (permanent, no `Retry-After`). |
-| `Rejected_Capacity` | 503 | `queue_full`, `no_backend`. |
+| `Rejected_Capacity` | 503 | `queue_full`, `no_backend`, `ledger_backpressure` (the ledger buffer is nearly full, D-10). |
 | `Shed` | 503 | `pressure_shed` (on arrival), `queue_timeout` (while queued). |
 | `Failed` | 502 | Backend error before the first token, with the retry already used or no other healthy backend. |
 | `Failed_Midstream` | SSE error event | The stream had already started. |
@@ -1036,3 +1036,4 @@ These decisions were made on 2026-10-22 to close gaps found in v1.0. Each one is
 | D-7 | Nano-USD per token cannot hold prices like $0.0375 per 1M tokens. | Pico-USD for prices and costs. Totals are summed in Postgres `numeric`. | 6 (ER), 6.1, Phase 2, 16.2 |
 | D-8 | `-race` needs cgo and `gcc` on Windows. | Develop on native Windows with MinGW-w64 `gcc` and Docker Desktop. Linux CI is the final authority. | 14.1 |
 | D-9 | Phase 0 plan (`docs/plans/phase-0.md`) added packages to the layout. | Approved: `internal/backendmodel` (pure, shared by the mock and replay), `internal/mockbackend`, `internal/archtest`, `internal/smoketest`, `deploy/`, `docs/plans/`. Bootstrap config lives in `internal/platform/config`, apart from the policy snapshots in `internal/config`. | 14.2, 16.2 |
+| D-10 | Phase 2 plan (`docs/plans/phase-2.md`, P2-Q1 to P2-Q8). | Tenants, aliases and prices live in plain tables loaded into a 2 s directory snapshot until Phase 4 config versions; keys stay outside versions. Tokens are estimated with chars ÷ k per alias. A nearly full ledger buffer sheds new requests with 503 `ledger_backpressure`; rows are never dropped. The admin key is configured by its SHA-256. An unpriced alias records NULL cost. `request_record` has `PRIMARY KEY (tenant_id, request_id)`, no `id`, `backend` as text, plus `usage_estimated`, `status_code` and `error_code`. `/readyz` waits for the first directory load. See ADR-0005. | 5.4, 6 (ER), FR-LED-01 to 04 |
