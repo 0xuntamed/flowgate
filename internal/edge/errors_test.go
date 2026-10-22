@@ -56,8 +56,9 @@ func TestErrors(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			g := startGateway(t, c.backend, func(cfg *Config, _ *string, _ *[]string) { cfg.MaxBodyBytes = 1024 })
+			g := startGateway(t, c.backend, withConfig(func(cfg *Config) { cfg.MaxBodyBytes = 1024 }))
 			req, err := http.NewRequest(c.method, g.url+c.path, strings.NewReader(c.body))
+			req.Header.Set("Authorization", "Bearer "+keyA)
 			require.NoError(t, err)
 			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)

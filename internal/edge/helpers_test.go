@@ -15,12 +15,15 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
 	"github.com/0xuntamed/flowgate/internal/mockbackend"
+	"github.com/0xuntamed/flowgate/internal/record"
+	"github.com/0xuntamed/flowgate/internal/tenant"
 )
 
 // fastMock has no time to first token and a 1 µs gap between tokens.
@@ -55,30 +58,102 @@ func fakeBackend(t *testing.T, h http.HandlerFunc) string {
 func testConfig() Config {
 	return Config{
 		MaxBodyBytes: 4 << 20, MaxResponseBytes: 16 << 20, MaxEventBytes: 1 << 20,
-		StallTimeout: 5 * time.Second, UpstreamTimeout: time.Minute,
+		StallTimeout: 5 * time.Second, UpstreamTimeout: time.Minute, LedgerHighWater: 0.8,
 	}
+}
+
+// The test directory: team-a may use every alias; team-b only chat-small.
+// chat-large has a price, chat-small has none.
+var (
+	keyA, _, hashA   = tenant.NewKey()
+	keyB, _, hashB   = tenant.NewKey()
+	revokedKey, _, _ = tenant.NewKey()
+	teamA            = tenant.Tenant{ID: uuid.New(), Name: "team-a"}
+	teamB            = tenant.Tenant{ID: uuid.New(), Name: "team-b", AllowedModels: []string{"chat-small"}}
+	priceLarge       = tenant.Price{Alias: "chat-large", InputPicoUSD: 500_000, OutputPicoUSD: 1_500_000,
+		EffectiveFrom: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+)
+
+func testDirectory() *tenant.Directory {
+	revoked := time.Now()
+	return tenant.NewDirectory(
+		[]tenant.Tenant{teamA, teamB},
+		[]tenant.Key{
+			{TenantID: teamA.ID, Hash: hashA},
+			{TenantID: teamB.ID, Hash: hashB},
+			{TenantID: teamA.ID, Hash: tenant.HashKey(revokedKey), RevokedAt: &revoked},
+		},
+		[]tenant.Alias{
+			{Name: "chat-large", BackendModel: "model-v1", CharsPerTokenMilli: 4000},
+			{Name: "chat-small", BackendModel: "model-v1", CharsPerTokenMilli: 4000},
+		},
+		[]tenant.Price{priceLarge},
+		time.Now(),
+	)
+}
+
+// fakeLedger collects rows in memory.
+type fakeLedger struct {
+	mu   sync.Mutex
+	rows []record.Row
+	fill float64
+}
+
+func (f *fakeLedger) Enqueue(r record.Row) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rows = append(f.rows, r)
+}
+
+func (f *fakeLedger) Fill() float64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fill
+}
+
+func (f *fakeLedger) setFill(v float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fill = v
+}
+
+func (f *fakeLedger) all() []record.Row {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]record.Row(nil), f.rows...)
 }
 
 type gateway struct {
-	url  string
-	h    *Handler
-	reg  *prometheus.Registry
-	logs *syncBuffer
+	url    string
+	h      *Handler
+	reg    *prometheus.Registry
+	logs   *syncBuffer
+	ledger *fakeLedger
+	dir    *tenant.Directory
 }
 
-type gatewayOption func(cfg *Config, apiKey *string, aliases *[]string)
+type gatewayOption func(cfg *Config, up *Upstream, dir **tenant.Directory)
+
+func withConfig(f func(*Config)) gatewayOption {
+	return func(cfg *Config, _ *Upstream, _ **tenant.Directory) { f(cfg) }
+}
+
+func withBackendKey(key string) gatewayOption {
+	return func(_ *Config, up *Upstream, _ **tenant.Directory) { up.APIKey = key }
+}
 
 func startGateway(t *testing.T, backendURL string, opts ...gatewayOption) *gateway {
 	t.Helper()
-	cfg, apiKey, aliases := testConfig(), "", []string{"chat-large=model-v1"}
-	for _, o := range opts {
-		o(&cfg, &apiKey, &aliases)
-	}
-	static, err := NewStatic(backendURL, apiKey, aliases)
+	cfg := testConfig()
+	up, err := NewUpstream(backendURL, "")
 	require.NoError(t, err)
+	dir := testDirectory()
+	for _, o := range opts {
+		o(&cfg, &up, &dir)
+	}
 
-	g := &gateway{reg: prometheus.NewRegistry(), logs: &syncBuffer{}}
-	g.h = New(cfg, static, slog.New(slog.NewJSONHandler(g.logs, nil)), g.reg)
+	g := &gateway{reg: prometheus.NewRegistry(), logs: &syncBuffer{}, ledger: &fakeLedger{}, dir: dir}
+	g.h = New(cfg, up, func() *tenant.Directory { return g.dir }, g.ledger, slog.New(slog.NewJSONHandler(g.logs, nil)), g.reg)
 	r := chi.NewRouter()
 	g.h.Mount(r)
 	ts := httptest.NewServer(r)
@@ -98,13 +173,38 @@ func withTokens(body, n string) string {
 	return strings.Replace(body, `"completion_tokens":5`, `"completion_tokens":`+n, 1)
 }
 
+func withModel(body, model string) string {
+	return strings.Replace(body, `"chat-large"`, `"`+model+`"`, 1)
+}
+
+// post sends body with team-a's key. Header pairs override that; an empty
+// value removes a header.
 func post(t *testing.T, ctx context.Context, url, body string, header ...string) *http.Response {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url+"/v1/chat/completions", strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+keyA)
 	for i := 0; i+1 < len(header); i += 2 {
-		req.Header.Set(header[i], header[i+1])
+		if header[i+1] == "" {
+			req.Header.Del(header[i])
+		} else {
+			req.Header.Set(header[i], header[i+1])
+		}
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { resp.Body.Close() })
+	return resp
+}
+
+// get sends a GET with key (or none if key is "").
+func get(t *testing.T, url, key string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	require.NoError(t, err)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -124,8 +224,8 @@ func sseData(r io.Reader) ([]string, error) {
 	return data, sc.Err()
 }
 
-// tokens returns the content of each chunk that carries content.
-func tokens(data []string) []string {
+// tokensOf returns the content of each chunk that carries content.
+func tokensOf(data []string) []string {
 	var out []string
 	for _, d := range data {
 		if c := gjson.Get(d, "choices.0.delta.content"); c.Exists() && c.Str != "" {
@@ -171,6 +271,22 @@ func (g *gateway) logLine(t *testing.T, id string) map[string]any {
 	return found
 }
 
+// row waits for the ledger row of the request with this ID.
+func (g *gateway) row(t *testing.T, id string) record.Row {
+	t.Helper()
+	var found record.Row
+	require.Eventually(t, func() bool {
+		for _, r := range g.ledger.all() {
+			if r.RequestID.String() == id {
+				found = r
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, time.Millisecond, "no ledger row for %s", id)
+	return found
+}
+
 func (g *gateway) family(t *testing.T, name string) *dto.MetricFamily {
 	t.Helper()
 	fams, err := g.reg.Gather()
@@ -183,22 +299,24 @@ func (g *gateway) family(t *testing.T, name string) *dto.MetricFamily {
 	return nil
 }
 
-// counter returns the value of the series of name whose labels include want.
+// counter sums the series of name whose labels include want.
 func (g *gateway) counter(t *testing.T, name string, want map[string]string) float64 {
 	t.Helper()
 	f := g.family(t, name)
 	if f == nil {
 		return 0
 	}
+	var sum float64
 	for _, m := range f.GetMetric() {
 		if hasLabels(m, want) {
 			if m.GetCounter() != nil {
-				return m.GetCounter().GetValue()
+				sum += m.GetCounter().GetValue()
+			} else {
+				sum += m.GetGauge().GetValue()
 			}
-			return m.GetGauge().GetValue()
 		}
 	}
-	return 0
+	return sum
 }
 
 // histogram returns the observations of the series of name whose labels

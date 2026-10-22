@@ -30,9 +30,9 @@ func newClient() *http.Client {
 }
 
 // send makes the backend request. Only the headers below reach the backend:
-// never the client's Authorization (FR-EDG-04 makes it Flowgate's own key).
-func (h *Handler) send(ctx context.Context, rec *record, be Backend, body []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, be.ChatURL, bytes.NewReader(body))
+// never the client's Authorization, which is the tenant's Flowgate key.
+func (h *Handler) send(ctx context.Context, rec *reqRecord, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.up.ChatURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -44,14 +44,15 @@ func (h *Handler) send(ctx context.Context, rec *record, be Backend, body []byte
 	}
 	req.Header.Set("User-Agent", "flowgate")
 	req.Header.Set("X-Request-Id", rec.id)
-	if be.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+be.APIKey)
+	if h.up.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+h.up.APIKey)
 	}
+	rec.forwarded = true
 	return h.client.Do(req)
 }
 
 // upstreamFailed handles a failure before anything was sent to the client.
-func (h *Handler) upstreamFailed(w http.ResponseWriter, r *http.Request, rec *record, err error, stalled bool) {
+func (h *Handler) upstreamFailed(w http.ResponseWriter, r *http.Request, rec *reqRecord, err error, stalled bool) {
 	rec.errDetail = err.Error()
 	switch {
 	case r.Context().Err() != nil:
@@ -64,10 +65,10 @@ func (h *Handler) upstreamFailed(w http.ResponseWriter, r *http.Request, rec *re
 	}
 }
 
-// upstreamStatus maps a backend error status (plan 4.5). A backend 429 is
+// upstreamStatus maps a backend error status (ADR-0004). A backend 429 is
 // capacity, so it becomes 503: 429 is only for a tenant's own quota
 // (FR-QUO-07).
-func (h *Handler) upstreamStatus(w http.ResponseWriter, rec *record, resp *http.Response) {
+func (h *Handler) upstreamStatus(w http.ResponseWriter, rec *reqRecord, resp *http.Response) {
 	code := resp.StatusCode
 	rec.errDetail = fmt.Sprintf("backend status %d", code)
 	switch {

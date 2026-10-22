@@ -14,7 +14,7 @@ import (
 func TestOfficialSDKThroughGateway(t *testing.T) {
 	_, mockURL := startMock(t, fastMock())
 	g := startGateway(t, mockURL)
-	client := openai.NewClient(option.WithBaseURL(g.url+"/v1/"), option.WithAPIKey("unused"), option.WithMaxRetries(0))
+	client := openai.NewClient(option.WithBaseURL(g.url+"/v1/"), option.WithAPIKey(keyA), option.WithMaxRetries(0))
 	params := openai.ChatCompletionNewParams{
 		Model:    "chat-large",
 		Messages: []openai.ChatCompletionMessageParamUnion{openai.UserMessage("Say hello")},

@@ -5,13 +5,16 @@ import (
 	"net/http"
 )
 
-// Outcomes are the final request states of spec 5.4 that Phase 1 can reach.
+// Outcomes are the final request states of spec 5.4 that the edge can reach
+// so far.
 const (
-	outcomeCompleted       = "completed"
-	outcomeCancelled       = "cancelled"
-	outcomeFailed          = "failed"
-	outcomeFailedMidstream = "failed_midstream"
-	outcomeRejectedInvalid = "rejected_invalid"
+	outcomeCompleted        = "completed"
+	outcomeCancelled        = "cancelled"
+	outcomeFailed           = "failed"
+	outcomeFailedMidstream  = "failed_midstream"
+	outcomeRejectedAuth     = "rejected_auth"
+	outcomeRejectedInvalid  = "rejected_invalid"
+	outcomeRejectedCapacity = "rejected_capacity"
 )
 
 // apiError is an error in the OpenAI format (FR-EDG-10), with the outcome it
@@ -27,6 +30,19 @@ type apiError struct {
 // invalid is the client's mistake: Rejected_Invalid.
 func invalid(status int, code, message string) apiError {
 	return apiError{status: status, typ: "invalid_request_error", code: code, message: message, outcome: outcomeRejectedInvalid}
+}
+
+// unauthorized is a missing or bad key: Rejected_Auth.
+func unauthorized(message string) apiError {
+	return apiError{status: http.StatusUnauthorized, typ: "invalid_request_error", code: "invalid_api_key", message: message,
+		outcome: outcomeRejectedAuth}
+}
+
+// capacity is system load, never the tenant's own quota: 503,
+// Rejected_Capacity (FR-QUO-07).
+func capacity(code, message string) apiError {
+	return apiError{status: http.StatusServiceUnavailable, typ: "server_error", code: code, message: message,
+		outcome: outcomeRejectedCapacity}
 }
 
 // failure is the backend's: Failed.
@@ -46,7 +62,7 @@ func (e apiError) event() []byte {
 }
 
 // writeError writes e as the response and records it.
-func writeError(w http.ResponseWriter, rec *record, e apiError) {
+func writeError(w http.ResponseWriter, rec *reqRecord, e apiError) {
 	rec.status, rec.outcome, rec.errCode = e.status, e.outcome, e.code
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(e.status)

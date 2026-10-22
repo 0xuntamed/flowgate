@@ -48,7 +48,7 @@ func TestRequestIDAndHeaders(t *testing.T) {
 	t.Run("no backend key", func(t *testing.T) {
 		g := startGateway(t, backend)
 		resp := post(t, t.Context(), g.url, nonStream(streamBody),
-			"X-Request-Id", "client-123", "Authorization", "Bearer client-secret", "Accept-Encoding", "gzip")
+			"X-Request-Id", "client-123", "Authorization", "Bearer "+keyA, "Accept-Encoding", "gzip")
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		id := resp.Header.Get("X-Flowgate-Request-Id")
 		parsed, err := uuid.Parse(id)
@@ -67,8 +67,8 @@ func TestRequestIDAndHeaders(t *testing.T) {
 	})
 
 	t.Run("backend key", func(t *testing.T) {
-		g := startGateway(t, backend, func(_ *Config, key *string, _ *[]string) { *key = "backend-key" })
-		post(t, t.Context(), g.url, nonStream(streamBody), "Authorization", "Bearer client-secret")
+		g := startGateway(t, backend, withBackendKey("backend-key"))
+		post(t, t.Context(), g.url, nonStream(streamBody), "Authorization", "Bearer "+keyA)
 		assert.Equal(t, "Bearer backend-key", recv(t, seen).Get("Authorization"))
 		assert.NotContains(t, g.logs.String(), "backend-key", "the backend key is never logged")
 	})
@@ -88,6 +88,7 @@ func TestNoPromptInLogsOrMetrics(t *testing.T) {
 	g.logLine(t, resp.Header.Get("X-Flowgate-Request-Id"))
 
 	assert.NotContains(t, g.logs.String(), marker)
+	assert.NotContains(t, g.logs.String(), keyA, "nor the API key")
 	rec := httptest.NewRecorder()
 	promhttp.HandlerFor(g.reg, promhttp.HandlerOpts{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	assert.NotContains(t, rec.Body.String(), marker)

@@ -2,16 +2,21 @@ package edge
 
 import "github.com/prometheus/client_golang/prometheus"
 
-// metrics are the edge's Prometheus metrics (NFR-11). Phase 2 adds the
-// tenant label.
+// metrics are the edge's Prometheus metrics (NFR-11). The tenant label is
+// a tenant name and the model label a known alias or "unknown", so clients
+// cannot grow the label sets.
 type metrics struct {
-	requests     *prometheus.CounterVec
-	duration     *prometheus.HistogramVec
-	ttft         *prometheus.HistogramVec
-	upstreamTTFT *prometheus.HistogramVec
-	overhead     prometheus.Histogram
-	chunkForward prometheus.Histogram
-	inflight     prometheus.Gauge
+	requests      *prometheus.CounterVec
+	tokens        *prometheus.CounterVec
+	duration      *prometheus.HistogramVec
+	ttft          *prometheus.HistogramVec
+	upstreamTTFT  *prometheus.HistogramVec
+	overhead      prometheus.Histogram
+	chunkForward  prometheus.Histogram
+	estimateError *prometheus.HistogramVec
+	authFailures  *prometheus.CounterVec
+	unpriced      *prometheus.CounterVec
+	inflight      prometheus.Gauge
 }
 
 var (
@@ -19,13 +24,17 @@ var (
 	ttftBuckets     = prometheus.ExponentialBucketsRange(0.001, 60, 24)
 	overheadBuckets = []float64{0.0001, 0.00025, 0.0005, 0.00075, 0.001, 0.0015, 0.002, 0.003, 0.004, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.1}
 	forwardBuckets  = []float64{0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.05}
+	errorBuckets    = []float64{-0.5, -0.25, -0.1, -0.05, 0, 0.05, 0.1, 0.25, 0.5, 1}
 )
 
 func newMetrics(reg prometheus.Registerer) *metrics {
 	m := &metrics{
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "flowgate_requests_total", Help: "Chat completion requests by model alias and outcome.",
-		}, []string{"model", "outcome"}),
+			Name: "flowgate_requests_total", Help: "Chat completion requests by tenant, model alias and outcome.",
+		}, []string{"tenant", "model", "outcome"}),
+		tokens: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "flowgate_tokens_total", Help: "Tokens recorded in the ledger, by tenant, model alias and kind (prompt or completion).",
+		}, []string{"tenant", "model", "kind"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "flowgate_request_duration_seconds", Help: "Chat completion time from request received to response end.",
 			Buckets: latencyBuckets,
@@ -46,10 +55,21 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 			Name: "flowgate_chunk_forward_seconds", Help: "Time from reading a backend SSE event to flushing it to the client (NFR-04).",
 			Buckets: forwardBuckets,
 		}),
+		estimateError: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "flowgate_token_estimate_error", Help: "Prompt token estimate error, (estimate - actual) / actual, per model alias (FR-TOK-05).",
+			Buckets: errorBuckets,
+		}, []string{"model"}),
+		authFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "flowgate_auth_failures_total", Help: "Requests rejected before a tenant was known, by reason.",
+		}, []string{"reason"}),
+		unpriced: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "flowgate_unpriced_requests_total", Help: "Requests with tokens but no price for their model alias; their cost is NULL.",
+		}, []string{"model"}),
 		inflight: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "flowgate_inflight", Help: "Requests the edge is serving now.",
 		}),
 	}
-	reg.MustRegister(m.requests, m.duration, m.ttft, m.upstreamTTFT, m.overhead, m.chunkForward, m.inflight)
+	reg.MustRegister(m.requests, m.tokens, m.duration, m.ttft, m.upstreamTTFT, m.overhead, m.chunkForward,
+		m.estimateError, m.authFailures, m.unpriced, m.inflight)
 	return m
 }

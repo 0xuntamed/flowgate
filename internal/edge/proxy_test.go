@@ -49,7 +49,7 @@ func TestStream(t *testing.T) {
 
 	data, err := sseData(resp.Body)
 	require.NoError(t, err)
-	assert.Len(t, tokens(data), 5)
+	assert.Len(t, tokensOf(data), 5)
 	assert.Equal(t, "[DONE]", data[len(data)-1])
 }
 
@@ -207,6 +207,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 		go func() {
 			defer close(done)
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, g.url+"/v1/chat/completions", strings.NewReader(streamBody))
+			req.Header.Set("Authorization", "Bearer "+keyA)
 			if resp, err := http.DefaultClient.Do(req); err == nil {
 				resp.Body.Close()
 			}
@@ -231,6 +232,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 			defer close(done)
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, g.url+"/v1/chat/completions",
 				strings.NewReader(nonStream(withTokens(streamBody, "1000"))))
+			req.Header.Set("Authorization", "Bearer "+keyA)
 			if resp, err := http.DefaultClient.Do(req); err == nil {
 				resp.Body.Close()
 			}
@@ -280,7 +282,7 @@ func TestBackendCrash(t *testing.T) {
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		data, err := sseData(resp.Body)
 		require.NoError(t, err, "the gateway ends its own response cleanly")
-		assert.Len(t, tokens(data), 2)
+		assert.Len(t, tokensOf(data), 2)
 		require.NotEmpty(t, data)
 		last := data[len(data)-1]
 		assert.Equal(t, "stream_interrupted", gjson.Get(last, "error.code").Str, last)
@@ -303,7 +305,7 @@ func TestBackendCrash(t *testing.T) {
 
 // T1-08: a backend that goes silent is cut off after the stall timeout.
 func TestStall(t *testing.T) {
-	short := func(cfg *Config, _ *string, _ *[]string) { cfg.StallTimeout = 100 * time.Millisecond }
+	short := withConfig(func(cfg *Config) { cfg.StallTimeout = 100 * time.Millisecond })
 
 	t.Run("after the first token", func(t *testing.T) {
 		backend := fakeBackend(t, func(w http.ResponseWriter, r *http.Request) {
@@ -318,7 +320,7 @@ func TestStall(t *testing.T) {
 		data, err := sseData(post(t, t.Context(), g.url, streamBody).Body)
 		require.NoError(t, err)
 		assert.Less(t, time.Since(began), 2*time.Second)
-		assert.Equal(t, []string{"hi"}, tokens(data))
+		assert.Equal(t, []string{"hi"}, tokensOf(data))
 		assert.Equal(t, "upstream_timeout", gjson.Get(data[len(data)-1], "error.code").Str)
 	})
 
