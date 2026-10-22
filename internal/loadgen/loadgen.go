@@ -204,6 +204,9 @@ func (s *samples) one(ctx context.Context, client *http.Client, url, apiKey stri
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

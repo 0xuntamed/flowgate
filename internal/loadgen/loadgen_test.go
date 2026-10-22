@@ -91,3 +91,23 @@ func TestRunCountsErrors(t *testing.T) {
 	assert.Equal(t, res.Requests, res.Errors["status_502"])
 	assert.Zero(t, res.TTFT.Count)
 }
+
+func TestRunSendsTheAPIKey(t *testing.T) {
+	// authHeader runs loadgen with key against a fresh backend and returns the
+	// Authorization header of its first request.
+	authHeader := func(key string) string {
+		seen := make(chan string, 1)
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case seen <- r.Header.Get("Authorization"):
+			default:
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer backend.Close()
+		Run(t.Context(), Config{URL: backend.URL, Model: "m", APIKey: key, Concurrency: 1, Duration: 20 * time.Millisecond}, NewClient(1))
+		return <-seen
+	}
+	assert.Equal(t, "Bearer fg_key", authHeader("fg_key"))
+	assert.Empty(t, authHeader(""), "no key, no header")
+}
