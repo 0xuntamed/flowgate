@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/0xuntamed/flowgate/internal/mockbackend"
 	"github.com/0xuntamed/flowgate/internal/platform/db"
 )
 
@@ -31,7 +34,7 @@ func get(t *testing.T, h http.Handler, path string) (int, map[string]any) {
 func TestHealthEndpoints(t *testing.T) {
 	ready := func() bool { return true }
 	down := func() db.Status { return db.Status{State: "unreachable", Error: "connection refused"} }
-	h := newRouter(ready, down, prometheus.NewRegistry())
+	h := newRouter(ready, down, prometheus.NewRegistry(), nil)
 
 	code, body := get(t, h, "/healthz")
 	assert.Equal(t, http.StatusOK, code)
@@ -42,11 +45,11 @@ func TestHealthEndpoints(t *testing.T) {
 	assert.Equal(t, "unreachable", body["postgres"])
 	assert.Equal(t, "connection refused", body["postgres_error"])
 
-	code, body = get(t, newRouter(ready, nil, prometheus.NewRegistry()), "/readyz")
+	code, body = get(t, newRouter(ready, nil, prometheus.NewRegistry(), nil), "/readyz")
 	assert.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "not configured", body["postgres"])
 
-	code, _ = get(t, newRouter(func() bool { return false }, nil, prometheus.NewRegistry()), "/readyz")
+	code, _ = get(t, newRouter(func() bool { return false }, nil, prometheus.NewRegistry(), nil), "/readyz")
 	assert.Equal(t, http.StatusServiceUnavailable, code)
 }
 
@@ -56,6 +59,8 @@ func TestServeWithoutPostgres(t *testing.T) {
 	env := []string{
 		"FLOWGATE_LISTEN_ADDR=" + addr,
 		"FLOWGATE_DATABASE_URL=postgres://flowgate:x@127.0.0.1:1/flowgate?connect_timeout=1",
+		"FLOWGATE_BACKEND_URL=http://127.0.0.1:1",
+		"FLOWGATE_MODEL_ALIASES=chat-large=model-v1",
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	var out bytes.Buffer
@@ -105,6 +110,8 @@ func TestCommandErrors(t *testing.T) {
 		{[]string{"migrate", "sideways"}, []string{"FLOWGATE_DATABASE_URL=postgres://x"}, 2, "unknown migrate command"},
 		{[]string{"migrate", "up"}, nil, 2, "DATABASE_URL is required"},
 		{[]string{"serve"}, []string{"FLOWGATE_LOG_LEVEL=loud"}, 2, "bad configuration"},
+		{[]string{"serve"}, nil, 2, "backend URL is required"},
+		{[]string{"serve"}, []string{"FLOWGATE_BACKEND_URL=http://b", "FLOWGATE_MODEL_ALIASES=broken"}, 2, `model alias "broken"`},
 		{[]string{"healthcheck", "-listen-addr", "127.0.0.1:1"}, nil, 1, "unhealthy"},
 	}
 	for _, c := range cases {
@@ -113,6 +120,53 @@ func TestCommandErrors(t *testing.T) {
 			assert.Equal(t, c.code, run(t.Context(), c.args, c.env, &bytes.Buffer{}, &stderr))
 			assert.Contains(t, stderr.String(), c.msg)
 		})
+	}
+}
+
+// T1-15 (wiring): serve proxies /v1 to the configured backend.
+func TestServeProxiesToBackend(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	set := mockbackend.Settings{
+		Seed: 1, Models: []string{"model-v1"}, DecodeTPS: 1_000_000, MaxConcurrentDecodes: 4,
+		KVCapacityTokens: 65536, KVOverridePermille: -1, CompletionMin: 3, CompletionMax: 3,
+	}
+	mock := httptest.NewServer(mockbackend.New(ctx, set, slog.New(slog.DiscardHandler)).Handler())
+	defer mock.Close()
+
+	addr := freeAddr(t)
+	env := []string{
+		"FLOWGATE_LISTEN_ADDR=" + addr,
+		"FLOWGATE_BACKEND_URL=" + mock.URL,
+		"FLOWGATE_MODEL_ALIASES=chat-large=model-v1",
+	}
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, []string{"serve"}, env, io.Discard, io.Discard) }()
+	require.Eventually(t, func() bool {
+		return run(t.Context(), []string{"healthcheck"}, env, io.Discard, io.Discard) == 0
+	}, 5*time.Second, 20*time.Millisecond)
+
+	resp, err := http.Post("http://"+addr+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"chat-large","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.NotEmpty(t, resp.Header.Get("X-Flowgate-Request-Id"))
+	assert.True(t, strings.HasSuffix(string(body), "data: [DONE]\n\n"), "%s", body)
+
+	resp, err = http.Get("http://" + addr + "/metrics")
+	require.NoError(t, err)
+	metrics, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Contains(t, string(metrics), `flowgate_requests_total{model="chat-large",outcome="completed"} 1`)
+
+	cancel()
+	select {
+	case code := <-done:
+		assert.Equal(t, 0, code)
+	case <-time.After(15 * time.Second):
+		t.Fatal("serve did not stop")
 	}
 }
 

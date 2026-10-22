@@ -1,5 +1,6 @@
-// Command flowgate is the inference gateway. In Phase 0 it serves health and
-// metrics endpoints and runs migrations; the proxy arrives in Phase 1.
+// Command flowgate is the inference gateway. In Phase 1 it proxies the
+// OpenAI chat API to one static backend, serves health and metrics
+// endpoints, and runs migrations.
 //
 //	flowgate [serve] [flags]
 //	flowgate migrate up|status [flags]
@@ -29,6 +30,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/0xuntamed/flowgate/internal/edge"
 	"github.com/0xuntamed/flowgate/internal/platform/config"
 	"github.com/0xuntamed/flowgate/internal/platform/db"
 	"github.com/0xuntamed/flowgate/internal/platform/httpserver"
@@ -54,6 +56,22 @@ type options struct {
 	DatabaseURL     string        `env:"DATABASE_URL" usage:"Postgres URL; empty runs without a database"`
 	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" default:"10s" usage:"how long open requests get to finish on shutdown"`
 	Log             logging.Settings
+
+	BackendURL           string        `env:"BACKEND_URL" usage:"base URL of the one backend, without /v1 (serve only)"`
+	BackendAPIKey        string        `env:"BACKEND_API_KEY" usage:"bearer token sent to the backend, if it needs one"`
+	ModelAliases         []string      `env:"MODEL_ALIASES" usage:"comma-separated alias=backend_model pairs (serve only)"`
+	MaxBodyBytes         int64         `env:"MAX_BODY_BYTES" default:"4194304" usage:"largest request body"`
+	MaxResponseBytes     int64         `env:"MAX_RESPONSE_BYTES" default:"16777216" usage:"largest non-stream response from the backend"`
+	MaxEventBytes        int           `env:"MAX_EVENT_BYTES" default:"1048576" usage:"largest single SSE event from the backend"`
+	UpstreamStallTimeout time.Duration `env:"UPSTREAM_STALL_TIMEOUT" default:"60s" usage:"a stream that sends nothing this long fails"`
+	UpstreamTimeout      time.Duration `env:"UPSTREAM_TIMEOUT" default:"10m" usage:"hard cap on one backend request"`
+}
+
+func (o options) edgeConfig() edge.Config {
+	return edge.Config{
+		MaxBodyBytes: o.MaxBodyBytes, MaxResponseBytes: o.MaxResponseBytes, MaxEventBytes: o.MaxEventBytes,
+		StallTimeout: o.UpstreamStallTimeout, UpstreamTimeout: o.UpstreamTimeout,
+	}
 }
 
 func (o options) Validate() error { return o.Log.Validate() }
@@ -111,21 +129,27 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 		return migrateCmd(ctx, opts, sub, stdout, stderr)
 	}
 
+	backends, err := edge.NewStatic(opts.BackendURL, opts.BackendAPIKey, opts.ModelAliases)
+	if err != nil {
+		fmt.Fprintf(stderr, "flowgate: bad configuration:\n%v\n", err)
+		return 2
+	}
 	log, _ := opts.Log.New(stdout)
 	log = log.With("component", "flowgate")
 	for _, w := range warnings {
 		log.Warn(w)
 	}
-	if err := serve(ctx, opts, log); err != nil {
+	if err := serve(ctx, opts, backends, log); err != nil {
 		log.Error("server stopped", "err", err)
 		return 1
 	}
 	return 0
 }
 
-func serve(ctx context.Context, opts options, log *slog.Logger) error {
+func serve(ctx context.Context, opts options, backends edge.Backends, log *slog.Logger) error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	api := edge.New(opts.edgeConfig(), backends, log, reg)
 
 	var dbStatus func() db.Status
 	if opts.DatabaseURL != "" {
@@ -145,19 +169,22 @@ func serve(ctx context.Context, opts options, log *slog.Logger) error {
 	}
 	// Ready once listening. Phase 4 adds "first config snapshot loaded".
 	var ready atomic.Bool
-	h := newRouter(ready.Load, dbStatus, reg)
+	h := newRouter(ready.Load, dbStatus, reg, api)
 	ready.Store(true)
-	log.Info("listening", "addr", ln.Addr().String(), "version", version)
+	log.Info("listening", "addr", ln.Addr().String(), "version", version, "backend", opts.BackendURL, "models", backends.Aliases())
 	return httpserver.Serve(ctx, log, ln, h, opts.ShutdownTimeout)
 }
 
 // newRouter returns the gateway's routes. dbStatus is nil when no database is
-// configured.
+// configured; api is nil in tests that only need the health endpoints.
 //
 // /readyz never fails because Postgres is down: the gateway must keep serving
 // without it (FR-CFG-04). The body still shows the database state.
-func newRouter(ready func() bool, dbStatus func() db.Status, reg *prometheus.Registry) http.Handler {
+func newRouter(ready func() bool, dbStatus func() db.Status, reg *prometheus.Registry, api *edge.Handler) http.Handler {
 	r := chi.NewRouter()
+	if api != nil {
+		api.Mount(r)
+	}
 	r.Get("/healthz", httpserver.Healthz)
 	r.Get("/readyz", httpserver.Readyz(ready, func() map[string]any {
 		d := map[string]any{"version": version}

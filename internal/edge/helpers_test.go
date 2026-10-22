@@ -90,7 +90,9 @@ func startGateway(t *testing.T, backendURL string, opts ...gatewayOption) *gatew
 // streamBody asks for 5 tokens, without usage.
 const streamBody = `{"model":"chat-large","messages":[{"role":"user","content":"Say hello"}],"stream":true,"mock":{"completion_tokens":5}}`
 
-func nonStream(body string) string { return strings.Replace(body, `"stream":true`, `"stream":false`, 1) }
+func nonStream(body string) string {
+	return strings.Replace(body, `"stream":true`, `"stream":false`, 1)
+}
 
 func withTokens(body, n string) string {
 	return strings.Replace(body, `"completion_tokens":5`, `"completion_tokens":`+n, 1)
