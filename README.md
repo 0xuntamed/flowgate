@@ -2,7 +2,7 @@
 
 Flowgate is a multi-tenant gateway in front of LLM backends (vLLM, llama.cpp, hosted APIs). Applications call it with the OpenAI API. It decides who runs, when and where: fair sharing between tenants, token quotas, cost per tenant, canary routing, and replay of real traffic against a new policy before it ships.
 
-**Status:** Phase 0 of 7. The foundation and the mock backend are in place; the gateway does not proxy requests yet. The source of truth is [docs/requirements.md](docs/requirements.md).
+**Status:** Phase 1 of 7. The gateway proxies the OpenAI chat API, streaming and not, to one static backend. Tenants, quotas and the scheduler come next. The source of truth is [docs/requirements.md](docs/requirements.md).
 
 ## Run the stack
 
@@ -14,17 +14,20 @@ docker compose up -d --build --wait
 
 | Service | URL |
 |---|---|
+| Gateway: OpenAI API (model `chat-large`) | http://localhost:8080/v1 |
 | Gateway health, readiness, metrics | http://localhost:8080/healthz, `/readyz`, `/metrics` |
 | Mock backend A (`model-v1`) | http://localhost:9001 |
 | Mock backend B (`model-v2`, slower) | http://localhost:9002 |
 | Prometheus | http://localhost:9090 |
 | Postgres | `127.0.0.1:25432` (user, password and database are all `flowgate`); set `PG_HOST_PORT` to change the port |
 
-Stream a completion from a mock:
+Stream a completion through the gateway. Any OpenAI client works with only the base URL changed to `http://localhost:8080/v1`:
 
 ```bash
-curl -N http://localhost:9001/v1/chat/completions -d '{"model":"model-v1","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}'
+curl -N http://localhost:8080/v1/chat/completions -d '{"model":"chat-large","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
+
+The mocks also answer directly, under their own model names (`model-v1` on port 9001, `model-v2` on 9002).
 
 Change a mock's timing or faults while it runs (see `internal/mockbackend/settings.go` for every setting):
 
@@ -44,6 +47,8 @@ You need Go 1.26 and Docker. Tests run with `-race`, which needs cgo and a C com
 | Lint | `golangci-lint run` (v2) |
 | Coverage gate | `bash scripts/covergate.sh 90 ./internal/sched ./internal/limiter` |
 | Smoke test the stack | `go test -tags smoke ./internal/smoketest` |
+| Official Python client against the stack | `pip install -r scripts/requirements-sdk.txt`, then `python scripts/sdk_check.py` |
+| Load test | `go run ./cmd/loadgen -concurrency 100 -duration 30s -scrape http://localhost:8080/metrics` |
 
 The same tasks exist as `make` targets (`mingw32-make` on Windows).
 
