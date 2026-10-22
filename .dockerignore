@@ -1,0 +1,9 @@
+.git
+.github
+bin
+docs
+web/node_modules
+web/.next
+*.test
+*.out
+coverage*.txt

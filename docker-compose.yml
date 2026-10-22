@@ -1,0 +1,83 @@
+# Local stack: docker compose up -d --build --wait
+# The dashboard joins in Phase 6. Credentials here are for local use only.
+name: flowgate
+
+x-flowgate: &flowgate
+  build: { context: ., target: flowgate }
+  image: flowgate:dev
+  environment:
+    FLOWGATE_DATABASE_URL: postgres://flowgate:flowgate@postgres:5432/flowgate?sslmode=disable
+
+x-mock: &mock
+  build: { context: ., target: mockbackend }
+  image: flowgate-mockbackend:dev
+  healthcheck:
+    test: ["CMD", "/mockbackend", "healthcheck"]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+
+services:
+  postgres:
+    image: postgres:16.13-alpine
+    environment:
+      POSTGRES_USER: flowgate
+      POSTGRES_PASSWORD: flowgate
+      POSTGRES_DB: flowgate
+    # 5432 is often taken by a local Postgres. Ports from 49152 up can be
+    # reserved by Hyper-V on Windows, so the default stays below that. Bound
+    # to localhost only: the credentials are for local use.
+    ports: ["127.0.0.1:${PG_HOST_PORT:-25432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowgate -d flowgate"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *flowgate
+    command: ["migrate", "up"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  flowgate:
+    <<: *flowgate
+    command: ["serve"]
+    ports: ["8080:8080"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "/flowgate", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  mock-a:
+    <<: *mock
+    environment:
+      MOCK_SEED: "1"
+      MOCK_MODELS: model-v1
+    ports: ["9001:9000"]
+
+  mock-b: # a slower backend, for canary and failover demos
+    <<: *mock
+    environment:
+      MOCK_SEED: "2"
+      MOCK_MODELS: model-v2
+      MOCK_TTFT_BASE_MS: "300"
+      MOCK_DECODE_TPS: "30"
+    ports: ["9002:9000"]
+
+  prometheus:
+    image: prom/prometheus:v3.10.0
+    volumes: ["./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

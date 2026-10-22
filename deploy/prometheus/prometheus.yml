@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: flowgate
+    static_configs:
+      - targets: ["flowgate:8080"]
+
+  - job_name: mockbackend
+    static_configs:
+      - targets: ["mock-a:9000", "mock-b:9000"]
