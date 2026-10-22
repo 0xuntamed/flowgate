@@ -199,10 +199,22 @@ func (h *Handler) proxyStream(w http.ResponseWriter, r *http.Request, rec *recor
 			return
 		}
 		if ev.done {
+			// Read to the end of the backend's response, so its connection
+			// goes back to the pool instead of being closed. The end follows
+			// [DONE] at once; if it does not, stop waiting soon.
+			timer.Reset(drainTimeout)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainLimit))
 			return
 		}
 	}
 }
+
+// After [DONE], the gateway reads at most drainLimit more bytes for at most
+// drainTimeout, to reach the end of the backend's response.
+const (
+	drainTimeout = time.Second
+	drainLimit   = 64 << 10
+)
 
 // interrupt ends a stream that already started with an error event and no
 // [DONE].

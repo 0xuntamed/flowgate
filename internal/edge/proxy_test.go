@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,6 +242,29 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 		assert.Less(t, took, 100*time.Millisecond)
 		<-done
 	})
+}
+
+// The gateway reads each backend response to the end, so its connections go
+// back to the pool. Otherwise every request would open a new connection.
+func TestUpstreamConnectionsAreReused(t *testing.T) {
+	mock, _ := startMock(t, fastMock())
+	var conns atomic.Int64
+	ts := httptest.NewUnstartedServer(mock.Handler())
+	ts.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	ts.Start()
+	t.Cleanup(ts.Close)
+	g := startGateway(t, ts.URL)
+
+	for range 20 {
+		_, err := sseData(post(t, t.Context(), g.url, streamBody).Body)
+		require.NoError(t, err)
+		_, _ = io.ReadAll(post(t, t.Context(), g.url, nonStream(streamBody)).Body)
+	}
+	assert.Equal(t, int64(1), conns.Load(), "40 sequential requests share one backend connection")
 }
 
 // T1-07: a failure after the first token ends the stream with an error
