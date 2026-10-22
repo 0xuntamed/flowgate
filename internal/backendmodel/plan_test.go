@@ -97,7 +97,7 @@ func TestFaultRates(t *testing.T) {
 	assert.Equal(t, [3]int{goldenErrors, goldenSlow, goldenCrash}, [3]int{errs, slow, crash}, "golden counts")
 }
 
-const goldenErrors, goldenSlow, goldenCrash = -1, -1, -1
+const goldenErrors, goldenSlow, goldenCrash = 1002, 1952, 477
 
 // Every value is drawn in a fixed order whatever the settings, so changing one
 // rate never changes another fault's decisions.
