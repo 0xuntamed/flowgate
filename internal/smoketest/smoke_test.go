@@ -68,6 +68,28 @@ func TestStack(t *testing.T) {
 		})
 	}
 
+	t.Run("gateway proxies a stream", func(t *testing.T) {
+		body := `{"model":"chat-large","messages":[{"role":"user","content":"smoke"}],"stream":true,"mock":{"completion_tokens":5}}`
+		resp, err := http.Post(gateway+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.NotEmpty(t, resp.Header.Get("X-Flowgate-Request-Id"))
+		data, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, 5, strings.Count(string(data), `"content":"`)-1, "5 tokens after the role chunk")
+		assert.True(t, strings.HasSuffix(string(data), "data: [DONE]\n\n"))
+	})
+
+	t.Run("gateway lists its models", func(t *testing.T) {
+		var list struct {
+			Data []struct{ ID string } `json:"data"`
+		}
+		require.Equal(t, http.StatusOK, getJSON(t, gateway+"/v1/models", &list))
+		require.Len(t, list.Data, 1)
+		assert.Equal(t, "chat-large", list.Data[0].ID)
+	})
+
 	t.Run("prometheus scrapes every target", func(t *testing.T) {
 		prom := url("SMOKE_PROMETHEUS", "http://localhost:9090")
 		var targets struct {

@@ -7,6 +7,8 @@ x-flowgate: &flowgate
   image: flowgate:dev
   environment:
     FLOWGATE_DATABASE_URL: postgres://flowgate:flowgate@postgres:5432/flowgate?sslmode=disable
+    FLOWGATE_BACKEND_URL: http://mock-a:9000
+    FLOWGATE_MODEL_ALIASES: chat-large=model-v1
 
 x-mock: &mock
   build: { context: ., target: mockbackend }

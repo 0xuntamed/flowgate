@@ -56,8 +56,14 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r scripts/requirements-sdk.txt
       - run: docker compose up -d --build --wait
       - run: go test -tags smoke -count=1 ./internal/smoketest
+      - name: Official OpenAI Python client through the gateway (T1-11)
+        run: python scripts/sdk_check.py http://localhost:8080/v1
       - if: failure()
         run: docker compose logs
       - if: always()
