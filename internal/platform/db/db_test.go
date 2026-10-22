@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -56,10 +57,12 @@ func TestMonitorTracksStateChanges(t *testing.T) {
 	defer cancel()
 	go m.Run(ctx)
 
-	require.Eventually(t, func() bool { return m.Status().State == "ok" }, time.Second, time.Millisecond)
+	// The status changes before the log line is written, so wait for both.
+	require.Eventually(t, func() bool {
+		return m.Status().State == "ok" && strings.Contains(logs.String(), "database reachable")
+	}, time.Second, time.Millisecond)
 	assert.Equal(t, int64(3), m.Status().SchemaVersion)
 	assert.Contains(t, logs.String(), "database unreachable")
-	assert.Contains(t, logs.String(), "database reachable")
 	assert.Equal(t, 1, bytes.Count([]byte(logs.String()), []byte("database unreachable")), "logs changes only, not every failed check")
 }
 
