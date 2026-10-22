@@ -72,7 +72,7 @@ func TestRunAgainstMock(t *testing.T) {
 	defer mock.Close()
 
 	res := Run(t.Context(), Config{URL: mock.URL, Model: "model-v1", Concurrency: 4, Duration: 300 * time.Millisecond,
-		CompletionTokens: 5, PromptBytes: 100}, NewClient(4))
+		CompletionTokens: 5, PromptBytes: 100, Ramp: 20 * time.Millisecond, Warmup: 50 * time.Millisecond}, NewClient(4))
 	require.Empty(t, res.Errors)
 	require.Positive(t, res.Requests)
 	assert.Equal(t, res.Requests, res.TTFT.Count)

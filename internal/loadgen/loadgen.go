@@ -9,6 +9,7 @@ package loadgen
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,8 @@ type Config struct {
 	Duration         time.Duration // no new requests start after this; open ones finish
 	CompletionTokens int           // sets mock.completion_tokens and max_tokens; 0 sets neither
 	PromptBytes      int           // size of the user message
+	Ramp             time.Duration // workers start evenly spread over this time
+	Warmup           time.Duration // requests that start before this are not recorded
 }
 
 // Summary is a set of durations in milliseconds.
@@ -45,36 +48,56 @@ type Summary struct {
 
 // Result is what a run measured.
 type Result struct {
-	Requests int            `json:"requests"`
-	Errors   map[string]int `json:"errors,omitempty"`
-	Seconds  float64        `json:"seconds"`
-	TTFT     Summary        `json:"ttft"`
-	Gap      Summary        `json:"gap"`
-	Total    Summary        `json:"total"`
+	Requests int               `json:"requests"`
+	Errors   map[string]int    `json:"errors,omitempty"`
+	Examples map[string]string `json:"error_examples,omitempty"` // one message per error kind
+	Seconds  float64           `json:"seconds"`
+	TTFT     Summary           `json:"ttft"`
+	Gap      Summary           `json:"gap"`
+	Total    Summary           `json:"total"`
 }
 
-// Run sends requests until cfg.Duration has passed or ctx ends, then waits
-// for the open requests. Every sample is kept, so memory grows with the run.
+// Run sends requests for cfg.Warmup plus cfg.Duration, or until ctx ends,
+// then waits for the open requests. Only requests that start after the
+// warmup are recorded. Every sample is kept, so memory grows with the run.
+//
+// Workers start spread over cfg.Ramp, and back off briefly after an error:
+// a thousand simultaneous connects overflow a listen backlog (about 200 on
+// Windows client editions), and a hot retry loop would only add errors.
 func Run(ctx context.Context, cfg Config, client *http.Client) Result {
 	url := strings.TrimRight(cfg.URL, "/") + "/v1/chat/completions"
 	body := requestBody(cfg)
-	start := time.Now()
-	deadline := start.Add(cfg.Duration)
+	measureFrom := time.Now().Add(cfg.Warmup)
+	deadline := measureFrom.Add(cfg.Duration)
 
 	results := make([]samples, cfg.Concurrency)
 	var wg sync.WaitGroup
 	for i := range results {
+		delay := cfg.Ramp * time.Duration(i) / time.Duration(cfg.Concurrency)
 		wg.Go(func() {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return
+			}
 			s := &results[i]
 			for time.Now().Before(deadline) && ctx.Err() == nil {
-				s.requests++
-				if err := s.one(ctx, client, url, body); err != nil {
-					s.fail(err)
+				record := !time.Now().Before(measureFrom)
+				err := s.one(ctx, client, url, body, record)
+				if record {
+					s.requests++
+					if err != nil {
+						s.fail(err)
+					}
+				}
+				if err != nil {
+					time.Sleep(20 * time.Millisecond)
 				}
 			}
 		})
 	}
 	wg.Wait()
+	start := measureFrom
 
 	var all samples
 	for _, s := range results {
@@ -84,13 +107,14 @@ func Run(ctx context.Context, cfg Config, client *http.Client) Result {
 		all.totals = append(all.totals, s.totals...)
 		for k, n := range s.errors {
 			if all.errors == nil {
-				all.errors = map[string]int{}
+				all.errors, all.examples = map[string]int{}, map[string]string{}
 			}
 			all.errors[k] += n
+			all.examples[k] = cmp.Or(all.examples[k], s.examples[k])
 		}
 	}
 	return Result{
-		Requests: all.requests, Errors: all.errors, Seconds: time.Since(start).Seconds(),
+		Requests: all.requests, Errors: all.errors, Examples: all.examples, Seconds: time.Since(start).Seconds(),
 		TTFT: Summarize(all.ttft), Gap: Summarize(all.gaps), Total: Summarize(all.totals),
 	}
 }
@@ -141,6 +165,7 @@ type samples struct {
 	requests           int
 	ttft, gaps, totals []time.Duration
 	errors             map[string]int
+	examples           map[string]string
 }
 
 var (
@@ -154,7 +179,7 @@ func (e statusError) Error() string { return fmt.Sprintf("status_%d", int(e)) }
 
 func (s *samples) fail(err error) {
 	if s.errors == nil {
-		s.errors = map[string]int{}
+		s.errors, s.examples = map[string]int{}, map[string]string{}
 	}
 	kind := "transport"
 	var status statusError
@@ -165,10 +190,13 @@ func (s *samples) fail(err error) {
 		kind = "cancelled"
 	}
 	s.errors[kind]++
+	if s.examples[kind] == "" {
+		s.examples[kind] = err.Error()
+	}
 }
 
-// one sends one streaming request and records its timings.
-func (s *samples) one(ctx context.Context, client *http.Client, url string, body []byte) error {
+// one sends one streaming request and, if record is set, records its timings.
+func (s *samples) one(ctx context.Context, client *http.Client, url string, body []byte, record bool) error {
 	began := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -220,6 +248,11 @@ func (s *samples) one(ctx context.Context, client *http.Client, url string, body
 	}
 	if last.IsZero() {
 		return errIncomplete
+	}
+	// Read to the end, so the connection is reused rather than closed.
+	_, _ = io.Copy(io.Discard, br)
+	if !record {
+		return nil
 	}
 	s.ttft = append(s.ttft, ttft)
 	s.gaps = append(s.gaps, gaps...)

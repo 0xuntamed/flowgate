@@ -34,6 +34,8 @@ type options struct {
 	Duration         time.Duration `env:"DURATION" default:"10s" usage:"how long to start new requests"`
 	CompletionTokens int           `env:"COMPLETION_TOKENS" default:"50" usage:"sets mock.completion_tokens and max_tokens; 0 sets neither"`
 	PromptBytes      int           `env:"PROMPT_BYTES" default:"200" usage:"size of the user message"`
+	Ramp             time.Duration `env:"RAMP" default:"2s" usage:"workers start evenly spread over this time"`
+	Warmup           time.Duration `env:"WARMUP" default:"5s" usage:"requests that start before this are not recorded; the run lasts warmup + duration"`
 	Scrape           string        `env:"SCRAPE" usage:"gateway /metrics URL, for its proxy overhead and chunk forward percentiles"`
 	JSON             bool          `env:"JSON" usage:"print the result as JSON"`
 }
@@ -94,6 +96,7 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 	rep.Result = loadgen.Run(ctx, loadgen.Config{
 		URL: opts.URL, Model: opts.Model, Concurrency: opts.Concurrency, Duration: opts.Duration,
 		CompletionTokens: opts.CompletionTokens, PromptBytes: opts.PromptBytes,
+		Ramp: opts.Ramp, Warmup: opts.Warmup,
 	}, client)
 
 	if opts.Scrape != "" {
@@ -125,7 +128,7 @@ func printText(w io.Writer, rep report) {
 		o.Concurrency, o.Duration, o.URL, o.Model, o.CompletionTokens)
 	fmt.Fprintf(w, "requests %d in %.1fs (%.1f/s), errors %d\n", r.Requests, r.Seconds, float64(r.Requests)/r.Seconds, sum(r.Errors))
 	for _, k := range slices.Sorted(maps.Keys(r.Errors)) {
-		fmt.Fprintf(w, "  %-20s %d\n", k, r.Errors[k])
+		fmt.Fprintf(w, "  %-20s %d   e.g. %s\n", k, r.Errors[k], r.Examples[k])
 	}
 	fmt.Fprintf(w, "\n%-28s %10s %10s %10s %10s %10s\n", "client-side (ms)", "count", "p50", "p90", "p99", "max")
 	for _, row := range []struct {
