@@ -1,9 +1,10 @@
-// Command flowgate is the inference gateway. In Phase 1 it proxies the
-// OpenAI chat API to one static backend, serves health and metrics
-// endpoints, and runs migrations.
+// Command flowgate is the inference gateway. It authenticates tenants,
+// proxies the OpenAI chat API to one static backend, records every request
+// in the usage ledger, and serves the admin API, health and metrics.
 //
 //	flowgate [serve] [flags]
 //	flowgate migrate up|status [flags]
+//	flowgate admin-key             print a new admin key and its SHA-256
 //	flowgate healthcheck [flags]   exit 0 if the running server's /healthz is OK
 //	flowgate version
 package main
@@ -21,7 +22,6 @@ import (
 	"os/signal"
 	"path"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,12 +30,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/0xuntamed/flowgate/internal/admin"
 	"github.com/0xuntamed/flowgate/internal/edge"
 	"github.com/0xuntamed/flowgate/internal/platform/config"
 	"github.com/0xuntamed/flowgate/internal/platform/db"
 	"github.com/0xuntamed/flowgate/internal/platform/httpserver"
 	"github.com/0xuntamed/flowgate/internal/platform/logging"
 	"github.com/0xuntamed/flowgate/internal/platform/migrate"
+	"github.com/0xuntamed/flowgate/internal/record"
+	"github.com/0xuntamed/flowgate/internal/tenant"
 	"github.com/0xuntamed/flowgate/migrations"
 )
 
@@ -47,34 +50,57 @@ const envPrefix = "FLOWGATE_"
 const usage = `usage:
   flowgate [serve] [flags]
   flowgate migrate up|status [flags]
+  flowgate admin-key
   flowgate healthcheck [flags]
   flowgate version
 `
 
 type options struct {
 	ListenAddr      string        `env:"LISTEN_ADDR" default:":8080" usage:"address to listen on"`
-	DatabaseURL     string        `env:"DATABASE_URL" usage:"Postgres URL; empty runs without a database"`
-	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" default:"10s" usage:"how long open requests get to finish on shutdown"`
+	DatabaseURL     string        `env:"DATABASE_URL" usage:"Postgres URL (serve and migrate)"`
+	ShutdownTimeout time.Duration `env:"SHUTDOWN_TIMEOUT" default:"10s" usage:"how long open requests, then the ledger flush, get on shutdown"`
 	Log             logging.Settings
 
 	BackendURL           string        `env:"BACKEND_URL" usage:"base URL of the one backend, without /v1 (serve only)"`
 	BackendAPIKey        string        `env:"BACKEND_API_KEY" usage:"bearer token sent to the backend, if it needs one"`
-	ModelAliases         []string      `env:"MODEL_ALIASES" usage:"comma-separated alias=backend_model pairs (serve only)"`
+	AdminKeySHA256       string        `env:"ADMIN_KEY_SHA256" usage:"hex SHA-256 of the admin key; empty turns the admin API off (see flowgate admin-key)"`
 	MaxBodyBytes         int64         `env:"MAX_BODY_BYTES" default:"4194304" usage:"largest request body"`
 	MaxResponseBytes     int64         `env:"MAX_RESPONSE_BYTES" default:"16777216" usage:"largest non-stream response from the backend"`
 	MaxEventBytes        int           `env:"MAX_EVENT_BYTES" default:"1048576" usage:"largest single SSE event from the backend"`
 	UpstreamStallTimeout time.Duration `env:"UPSTREAM_STALL_TIMEOUT" default:"60s" usage:"a stream that sends nothing this long fails"`
 	UpstreamTimeout      time.Duration `env:"UPSTREAM_TIMEOUT" default:"10m" usage:"hard cap on one backend request"`
+
+	DirectoryRefresh time.Duration `env:"DIRECTORY_REFRESH" default:"2s" usage:"how often tenants, keys, aliases and prices are reloaded"`
+	LedgerBuffer     int           `env:"LEDGER_BUFFER" default:"50000" usage:"ledger rows held in memory before requests wait"`
+	LedgerBatch      int           `env:"LEDGER_BATCH" default:"500" usage:"ledger rows per insert"`
+	LedgerFlushEvery time.Duration `env:"LEDGER_FLUSH_EVERY" default:"1s" usage:"the longest a ledger row waits to be written"`
+	LedgerHighWater  int           `env:"LEDGER_HIGH_WATER_PERMILLE" default:"800" usage:"ledger buffer fill (thousandths) above which new requests get 503"`
+}
+
+func (o options) Validate() error {
+	var p config.Problems
+	if err := o.Log.Validate(); err != nil {
+		p.Add("%v", err)
+	}
+	if o.DirectoryRefresh <= 0 || o.DirectoryRefresh > 5*time.Second {
+		p.Add("DIRECTORY_REFRESH must be above 0 and at most 5s, so revoked keys stop working within 5 s (FR-TEN-02)")
+	}
+	if o.LedgerBuffer < 1 || o.LedgerBatch < 1 || o.LedgerFlushEvery <= 0 || o.LedgerFlushEvery > time.Second {
+		p.Add("LEDGER_BUFFER and LEDGER_BATCH must be at least 1, and LEDGER_FLUSH_EVERY above 0 and at most 1s (FR-LED-04)")
+	}
+	if o.LedgerHighWater < 1 || o.LedgerHighWater > 1000 {
+		p.Add("LEDGER_HIGH_WATER_PERMILLE must be 1 to 1000")
+	}
+	return p.Err()
 }
 
 func (o options) edgeConfig() edge.Config {
 	return edge.Config{
 		MaxBodyBytes: o.MaxBodyBytes, MaxResponseBytes: o.MaxResponseBytes, MaxEventBytes: o.MaxEventBytes,
 		StallTimeout: o.UpstreamStallTimeout, UpstreamTimeout: o.UpstreamTimeout,
+		LedgerHighWater: float64(o.LedgerHighWater) / 1000,
 	}
 }
-
-func (o options) Validate() error { return o.Log.Validate() }
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -97,6 +123,10 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 			return 2
 		}
 		sub, args = args[0], args[1:]
+	case "admin-key":
+		key := tenant.NewAdminKey()
+		fmt.Fprintf(stdout, "admin key (keep it secret; it is not stored): %s\nFLOWGATE_ADMIN_KEY_SHA256=%s\n", key, admin.KeyHash(key))
+		return 0
 	case "version":
 		fmt.Fprintln(stdout, version)
 		return 0
@@ -129,76 +159,115 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 		return migrateCmd(ctx, opts, sub, stdout, stderr)
 	}
 
-	backends, err := edge.NewStatic(opts.BackendURL, opts.BackendAPIKey, opts.ModelAliases)
+	var problems config.Problems
+	up, err := edge.NewUpstream(opts.BackendURL, opts.BackendAPIKey)
 	if err != nil {
+		problems.Add("%v", err)
+	}
+	if opts.DatabaseURL == "" {
+		problems.Add("%sDATABASE_URL is required: tenants, keys and the ledger live in Postgres", envPrefix)
+	}
+	var adminHash *[32]byte
+	if opts.AdminKeySHA256 != "" {
+		h, err := admin.ParseKeyHash(opts.AdminKeySHA256)
+		if err != nil {
+			problems.Add("%v", err)
+		}
+		adminHash = &h
+	}
+	if err := problems.Err(); err != nil {
 		fmt.Fprintf(stderr, "flowgate: bad configuration:\n%v\n", err)
 		return 2
 	}
+
 	log, _ := opts.Log.New(stdout)
 	log = log.With("component", "flowgate")
 	for _, w := range warnings {
 		log.Warn(w)
 	}
-	if err := serve(ctx, opts, backends, log); err != nil {
+	if adminHash == nil {
+		log.Warn("no " + envPrefix + "ADMIN_KEY_SHA256: the admin API is off")
+	}
+	if err := serve(ctx, opts, up, adminHash, log); err != nil {
 		log.Error("server stopped", "err", err)
 		return 1
 	}
 	return 0
 }
 
-func serve(ctx context.Context, opts options, backends edge.Backends, log *slog.Logger) error {
+func serve(ctx context.Context, opts options, up edge.Upstream, adminHash *[32]byte, log *slog.Logger) error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	api := edge.New(opts.edgeConfig(), backends, log, reg)
 
-	var dbStatus func() db.Status
-	if opts.DatabaseURL != "" {
-		pool, err := db.Open(ctx, opts.DatabaseURL)
-		if err != nil {
-			return err
+	pool, err := db.Open(ctx, opts.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	mon := db.NewMonitor(db.PoolChecker{Pool: pool}, log)
+	go mon.Run(ctx)
+
+	store := tenant.NewStore(pool)
+	loader := tenant.NewLoader(store, log, reg, opts.DirectoryRefresh)
+	go loader.Run(ctx)
+	ledger := record.PG{Pool: pool}
+	writer := record.NewWriter(ledger, record.WriterConfig{
+		Buffer: opts.LedgerBuffer, Batch: opts.LedgerBatch, FlushEvery: opts.LedgerFlushEvery,
+	}, log, reg)
+	go writer.Run()
+
+	apis := []mounter{edge.New(opts.edgeConfig(), up, loader.Current, writer, log, reg)}
+	if adminHash != nil {
+		apis = append(apis, admin.New(store, ledger, loader.LoadNow, *adminHash, log))
+	}
+	details := func() map[string]any {
+		st := mon.Status()
+		d := map[string]any{"version": version, "postgres": st.State, "schema_version": st.SchemaVersion,
+			"ledger_buffer_fill": writer.Fill()}
+		if st.Error != "" {
+			d["postgres_error"] = st.Error
 		}
-		defer pool.Close()
-		mon := db.NewMonitor(db.PoolChecker{Pool: pool}, log)
-		go mon.Run(ctx)
-		dbStatus = mon.Status
+		if dir := loader.Current(); dir != nil {
+			d["directory_age_seconds"] = time.Since(dir.LoadedAt).Seconds()
+		} else {
+			d["directory"] = "not loaded"
+		}
+		return d
 	}
 
 	ln, err := net.Listen("tcp", opts.ListenAddr)
 	if err != nil {
 		return err
 	}
-	// Ready once listening. Phase 4 adds "first config snapshot loaded".
-	var ready atomic.Bool
-	h := newRouter(ready.Load, dbStatus, reg, api)
-	ready.Store(true)
-	log.Info("listening", "addr", ln.Addr().String(), "version", version, "backend", opts.BackendURL, "models", backends.Aliases())
-	return httpserver.Serve(ctx, log, ln, h, opts.ShutdownTimeout)
+	log.Info("listening", "addr", ln.Addr().String(), "version", version, "backend", opts.BackendURL)
+	serveErr := httpserver.Serve(ctx, log, ln, newRouter(loader.Ready, details, reg, apis...), opts.ShutdownTimeout)
+
+	// Every request has ended; write the ledger rows still buffered.
+	fctx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)
+	defer cancel()
+	if err := writer.Close(fctx); err != nil {
+		log.Error("ledger rows lost at shutdown", "err", err)
+		return errors.Join(serveErr, err)
+	}
+	log.Info("ledger flushed")
+	return serveErr
 }
 
-// newRouter returns the gateway's routes. dbStatus is nil when no database is
-// configured; api is nil in tests that only need the health endpoints.
+type mounter interface{ Mount(chi.Router) }
+
+// newRouter returns the gateway's routes.
 //
-// /readyz never fails because Postgres is down: the gateway must keep serving
-// without it (FR-CFG-04). The body still shows the database state.
-func newRouter(ready func() bool, dbStatus func() db.Status, reg *prometheus.Registry, api *edge.Handler) http.Handler {
+// /readyz waits for the first tenant directory load: nothing can be
+// authenticated before it. After that, Postgres being down does not make the
+// gateway unready (FR-CFG-04). details reports the state for people and
+// alerts.
+func newRouter(ready func() bool, details func() map[string]any, reg *prometheus.Registry, apis ...mounter) http.Handler {
 	r := chi.NewRouter()
-	if api != nil {
-		api.Mount(r)
+	for _, a := range apis {
+		a.Mount(r)
 	}
 	r.Get("/healthz", httpserver.Healthz)
-	r.Get("/readyz", httpserver.Readyz(ready, func() map[string]any {
-		d := map[string]any{"version": version}
-		if dbStatus == nil {
-			d["postgres"] = "not configured"
-			return d
-		}
-		st := dbStatus()
-		d["postgres"], d["schema_version"] = st.State, st.SchemaVersion
-		if st.Error != "" {
-			d["postgres_error"] = st.Error
-		}
-		return d
-	}))
+	r.Get("/readyz", httpserver.Readyz(ready, details))
 	r.Method(http.MethodGet, "/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	return r
 }
