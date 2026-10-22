@@ -23,7 +23,7 @@ From spec section 15, Phase 0 builds: repo layout, Docker Compose (Postgres, Pro
 | MinGW-w64 `gcc` | **Missing** | Install (needed for `-race`, D-8) |
 | `make` | **Missing** | See P0-Q2 |
 | `golangci-lint` v2 | **Missing** | Install the release binary |
-| Port 5432 | **In use** (likely a local Postgres) | Compose maps Postgres to host port **55432** |
+| Port 5432 | **In use** (likely a local Postgres) | Compose maps Postgres to host port **25432** (55432 turned out to be in a Hyper-V reserved range, and 15432 belongs to another project) |
 
 ---
 
@@ -197,7 +197,7 @@ One multi-stage `Dockerfile` with targets `flowgate` and `mockbackend`: `CGO_ENA
 
 | Service | Details |
 |---|---|
-| `postgres` | 16, `pg_isready` health check, named volume, host port **55432** |
+| `postgres` | 16, `pg_isready` health check, named volume, host port **127.0.0.1:25432** (override with `PG_HOST_PORT`) |
 | `migrate` | One-shot `flowgate migrate up`, after `postgres` is healthy |
 | `flowgate` | After `migrate` completes, port 8080, health check via `flowgate healthcheck` |
 | `mock-a` | Port 9001, seed 1, default profile |
