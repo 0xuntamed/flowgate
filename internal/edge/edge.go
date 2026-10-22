@@ -9,7 +9,6 @@ package edge
 import (
 	"log/slog"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -46,27 +45,27 @@ type Handler struct {
 	backends Backends
 	log      *slog.Logger
 	client   *http.Client
+	m        *metrics
 }
 
 // New returns a Handler. Its metrics are registered on reg.
 func New(cfg Config, backends Backends, log *slog.Logger, reg prometheus.Registerer) *Handler {
-	return &Handler{cfg: cfg, backends: backends, log: log}
+	return &Handler{cfg: cfg, backends: backends, log: log, client: newClient(), m: newMetrics(reg)}
 }
 
-// Mount adds the /v1 routes to r.
+// Mount adds the /v1 routes to r. Every /v1 request, including unknown
+// paths, gets a request ID, an access log line and OpenAI-format errors.
 func (h *Handler) Mount(r chi.Router) {
 	r.Route("/v1", func(r chi.Router) {
+		r.Use(h.observe)
 		r.Post("/chat/completions", h.chatCompletions)
 		r.Get("/models", h.models)
+		r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, recordOf(r), invalid(http.StatusNotFound, "not_found", "no route for "+clip(r.URL.Path)))
+		})
+		r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, recordOf(r), invalid(http.StatusMethodNotAllowed, "method_not_allowed",
+				r.Method+" is not allowed on "+clip(r.URL.Path)))
+		})
 	})
 }
-
-func (h *Handler) chatCompletions(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusNotImplemented)
-}
-
-func (h *Handler) models(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusNotImplemented)
-}
-
-var _ = url.Parse

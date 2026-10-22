@@ -196,7 +196,8 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 		mock, mockURL := startMock(t, set)
 		g := startGateway(t, mockURL)
 
-		firstToken(t, post(t, t.Context(), mockURL, withTokens(streamBody, "1000")).Body) // takes the only slot
+		direct := strings.Replace(withTokens(streamBody, "1000"), "chat-large", "model-v1", 1)
+		firstToken(t, post(t, t.Context(), mockURL, direct).Body) // takes the only slot
 
 		ctx, leave := context.WithCancel(t.Context())
 		done := make(chan struct{})
