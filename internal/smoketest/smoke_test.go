@@ -4,6 +4,7 @@ package smoketest
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -13,7 +14,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
+
+// devAdminKey matches FLOWGATE_ADMIN_KEY_SHA256 in docker-compose.yml. It is
+// for the local stack only.
+const devAdminKey = "fga_dev_only_not_for_production"
 
 func url(env, fallback string) string {
 	if v := os.Getenv(env); v != "" {
@@ -33,8 +39,24 @@ func getJSON(t *testing.T, u string, v any) int {
 	return resp.StatusCode
 }
 
+// call sends a request with a bearer key and returns the status, body and
+// headers.
+func call(t *testing.T, method, u, key, body string) (int, string, http.Header) {
+	t.Helper()
+	req, err := http.NewRequest(method, u, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, string(b), resp.Header
+}
+
 func TestStack(t *testing.T) {
 	gateway := url("SMOKE_GATEWAY", "http://localhost:8080")
+	adminKey := url("SMOKE_ADMIN_KEY", devAdminKey)
 
 	t.Run("gateway is healthy", func(t *testing.T) {
 		var body map[string]any
@@ -68,26 +90,50 @@ func TestStack(t *testing.T) {
 		})
 	}
 
+	// Set up a tenant of its own through the admin API. The alias and price
+	// may exist from an earlier run.
+	var key, tenantName string
+	t.Run("admin API sets up a tenant", func(t *testing.T) {
+		status, body, _ := call(t, "POST", gateway+"/admin/v1/model-aliases", adminKey, `{"name":"chat-large","backend_model":"model-v1"}`)
+		require.Contains(t, []int{http.StatusCreated, http.StatusConflict}, status, body)
+		status, body, _ = call(t, "POST", gateway+"/admin/v1/prices", adminKey,
+			`{"model":"chat-large","input_pico_usd_per_token":500000,"output_pico_usd_per_token":1500000,"effective_from":"2026-01-01T00:00:00Z"}`)
+		require.Contains(t, []int{http.StatusCreated, http.StatusConflict}, status, body)
+		tenantName = fmt.Sprintf("smoke-%d", time.Now().UnixNano())
+		status, body, _ = call(t, "POST", gateway+"/admin/v1/tenants", adminKey, `{"name":"`+tenantName+`"}`)
+		require.Equal(t, http.StatusCreated, status, body)
+		status, body, _ = call(t, "POST", gateway+"/admin/v1/tenants/"+gjson.Get(body, "id").Str+"/keys", adminKey, `{"name":"smoke"}`)
+		require.Equal(t, http.StatusCreated, status, body)
+		key = gjson.Get(body, "key").Str
+	})
+	require.NotEmpty(t, key)
+
 	t.Run("gateway proxies a stream", func(t *testing.T) {
-		body := `{"model":"chat-large","messages":[{"role":"user","content":"smoke"}],"stream":true,"mock":{"completion_tokens":5}}`
-		resp, err := http.Post(gateway+"/v1/chat/completions", "application/json", strings.NewReader(body))
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		assert.NotEmpty(t, resp.Header.Get("X-Flowgate-Request-Id"))
-		data, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		assert.Equal(t, 5, strings.Count(string(data), `"content":"`)-1, "5 tokens after the role chunk")
-		assert.True(t, strings.HasSuffix(string(data), "data: [DONE]\n\n"))
+		status, data, hdr := call(t, "POST", gateway+"/v1/chat/completions", key,
+			`{"model":"chat-large","messages":[{"role":"user","content":"smoke"}],"stream":true,"mock":{"completion_tokens":5}}`)
+		require.Equal(t, http.StatusOK, status, data)
+		assert.NotEmpty(t, hdr.Get("X-Flowgate-Request-Id"))
+		assert.Equal(t, 5, strings.Count(data, `"content":"`)-1, "5 tokens after the role chunk")
+		assert.True(t, strings.HasSuffix(data, "data: [DONE]\n\n"))
 	})
 
 	t.Run("gateway lists its models", func(t *testing.T) {
-		var list struct {
-			Data []struct{ ID string } `json:"data"`
-		}
-		require.Equal(t, http.StatusOK, getJSON(t, gateway+"/v1/models", &list))
-		require.Len(t, list.Data, 1)
-		assert.Equal(t, "chat-large", list.Data[0].ID)
+		status, body, _ := call(t, "GET", gateway+"/v1/models", key, "")
+		require.Equal(t, http.StatusOK, status)
+		assert.Contains(t, body, `"id":"chat-large"`)
+	})
+
+	t.Run("gateway rejects a bad key", func(t *testing.T) {
+		status, body, _ := call(t, "POST", gateway+"/v1/chat/completions", "fg_wrong", `{}`)
+		assert.Equal(t, http.StatusUnauthorized, status)
+		assert.Equal(t, "invalid_api_key", gjson.Get(body, "error.code").Str)
+	})
+
+	t.Run("the ledger records the request", func(t *testing.T) {
+		require.Eventually(t, func() bool {
+			status, body, _ := call(t, "GET", gateway+"/admin/v1/usage?group_by=tenant&tenant="+tenantName, adminKey, "")
+			return status == http.StatusOK && gjson.Get(body, "data.0.requests").Int() == 2 // the stream and /v1/models
+		}, 10*time.Second, 200*time.Millisecond)
 	})
 
 	t.Run("prometheus scrapes every target", func(t *testing.T) {

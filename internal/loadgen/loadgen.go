@@ -29,6 +29,7 @@ import (
 type Config struct {
 	URL              string        // base URL; requests go to URL/v1/chat/completions
 	Model            string        //
+	APIKey           string        // tenant key, sent as a bearer token if set
 	Concurrency      int           // workers; each sends one request at a time
 	Duration         time.Duration // no new requests start after this; open ones finish
 	CompletionTokens int           // sets mock.completion_tokens and max_tokens; 0 sets neither
@@ -83,7 +84,7 @@ func Run(ctx context.Context, cfg Config, client *http.Client) Result {
 			s := &results[i]
 			for time.Now().Before(deadline) && ctx.Err() == nil {
 				record := !time.Now().Before(measureFrom)
-				err := s.one(ctx, client, url, body, record)
+				err := s.one(ctx, client, url, cfg.APIKey, body, record)
 				if record {
 					s.requests++
 					if err != nil {
@@ -196,7 +197,7 @@ func (s *samples) fail(err error) {
 }
 
 // one sends one streaming request and, if record is set, records its timings.
-func (s *samples) one(ctx context.Context, client *http.Client, url string, body []byte, record bool) error {
+func (s *samples) one(ctx context.Context, client *http.Client, url, apiKey string, body []byte, record bool) error {
 	began := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {

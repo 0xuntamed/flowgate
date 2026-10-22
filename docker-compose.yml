@@ -8,7 +8,9 @@ x-flowgate: &flowgate
   environment:
     FLOWGATE_DATABASE_URL: postgres://flowgate:flowgate@postgres:5432/flowgate?sslmode=disable
     FLOWGATE_BACKEND_URL: http://mock-a:9000
-    FLOWGATE_MODEL_ALIASES: chat-large=model-v1
+    # SHA-256 of the dev-only admin key fga_dev_only_not_for_production.
+    # Make your own with: flowgate admin-key
+    FLOWGATE_ADMIN_KEY_SHA256: 8c89f36d39603889dae04e89427c25fb7d561f5a7a7c8177eaf57dbd4ff5def9
 
 x-mock: &mock
   build: { context: ., target: mockbackend }

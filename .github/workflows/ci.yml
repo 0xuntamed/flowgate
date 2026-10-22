@@ -62,9 +62,21 @@ jobs:
       - run: pip install -r scripts/requirements-sdk.txt
       - run: docker compose up -d --build --wait
       - run: go test -tags smoke -count=1 ./internal/smoketest
-      - name: Official OpenAI Python client through the gateway (T1-11)
-        run: python scripts/sdk_check.py http://localhost:8080/v1
+      - name: Official OpenAI Python client through the gateway (T1-11, T2-18)
+        run: python scripts/sdk_check.py http://localhost:8080
       - if: failure()
         run: docker compose logs
       - if: always()
         run: docker compose down -v
+
+  crash:
+    runs-on: ubuntu-latest
+    env:
+      FLOWGATE_REQUIRE_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Kill and SIGTERM the gateway under load; check lost ledger rows (T2-16)
+        run: go test -tags crash -count=1 -v ./internal/crashtest

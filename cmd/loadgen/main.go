@@ -30,6 +30,7 @@ const envPrefix = "LOADGEN_"
 type options struct {
 	URL              string        `env:"URL" default:"http://localhost:8080" usage:"base URL of the gateway or a backend"`
 	Model            string        `env:"MODEL" default:"chat-large" usage:"model alias (or backend model when calling a backend)"`
+	APIKey           string        `env:"API_KEY" usage:"tenant key for the gateway; empty when calling a backend directly"`
 	Concurrency      int           `env:"CONCURRENCY" default:"10" usage:"concurrent workers, one request each at a time"`
 	Duration         time.Duration `env:"DURATION" default:"10s" usage:"how long to start new requests"`
 	CompletionTokens int           `env:"COMPLETION_TOKENS" default:"50" usage:"sets mock.completion_tokens and max_tokens; 0 sets neither"`
@@ -94,7 +95,7 @@ func run(ctx context.Context, args, environ []string, stdout, stderr io.Writer) 
 
 	rep := report{Config: opts}
 	rep.Result = loadgen.Run(ctx, loadgen.Config{
-		URL: opts.URL, Model: opts.Model, Concurrency: opts.Concurrency, Duration: opts.Duration,
+		URL: opts.URL, Model: opts.Model, APIKey: opts.APIKey, Concurrency: opts.Concurrency, Duration: opts.Duration,
 		CompletionTokens: opts.CompletionTokens, PromptBytes: opts.PromptBytes,
 		Ramp: opts.Ramp, Warmup: opts.Warmup,
 	}, client)
