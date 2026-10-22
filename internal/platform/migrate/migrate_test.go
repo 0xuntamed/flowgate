@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"database/sql"
+	"io/fs"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -32,22 +33,28 @@ func TestMigrations(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(0), v, "no migrations yet")
 
+		files, err := fs.Glob(migrations.FS, "*.sql")
+		require.NoError(t, err)
+		latest := int64(len(files)) // files are numbered 00001, 00002, ...
+
 		v, err = Up(t.Context(), admin, migrations.FS)
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), v)
+		assert.Equal(t, latest, v)
 
 		v, err = Up(t.Context(), admin, migrations.FS)
 		require.NoError(t, err, "a second up does nothing")
-		assert.Equal(t, int64(1), v)
+		assert.Equal(t, latest, v)
 
 		st, err := Status(t.Context(), admin, migrations.FS)
 		require.NoError(t, err)
-		require.Len(t, st, 1)
-		assert.Equal(t, goose.StateApplied, st[0].State)
+		require.Len(t, st, len(files))
+		for _, s := range st {
+			assert.Equal(t, goose.StateApplied, s.State, s.Source.Path)
+		}
 
 		v, err = check.Check(t.Context())
 		require.NoError(t, err)
-		assert.Equal(t, int64(1), v, "the checker sees the applied version")
+		assert.Equal(t, latest, v, "the checker sees the applied version")
 	})
 
 	t.Run("migrations that create tables", func(t *testing.T) {
