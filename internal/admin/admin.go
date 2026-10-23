@@ -74,6 +74,8 @@ func (a *API) Mount(r chi.Router) {
 		r.Post("/tenants", a.createTenant)
 		r.Get("/tenants", a.listTenants)
 		r.Patch("/tenants/{id}", a.updateTenant)
+		r.Get("/tenants/{id}/quota", a.getQuota)
+		r.Put("/tenants/{id}/quota", a.setQuota)
 		r.Post("/tenants/{id}/keys", a.createKey)
 		r.Get("/tenants/{id}/keys", a.listKeys)
 		r.Post("/keys/{id}/revoke", a.revokeKey)
@@ -140,6 +142,28 @@ func (a *API) updateTenant(w http.ResponseWriter, r *http.Request) {
 	}
 	t, err := a.store.UpdateTenant(r.Context(), id, spec)
 	a.respond(w, r, http.StatusOK, t, err, true)
+}
+
+func (a *API) getQuota(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	t, err := a.store.GetTenant(r.Context(), id)
+	a.respond(w, r, http.StatusOK, t.Quota, err, false)
+}
+
+// setQuota replaces a tenant's quota policy. Fields left out take the
+// defaults; null limits are unlimited (FR-QUO-09). It applies to requests
+// admitted after the next directory reload (FR-QUO-05).
+func (a *API) setQuota(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	q := tenant.DefaultQuota()
+	if !ok || !decode(w, r, &q) {
+		return
+	}
+	t, err := a.store.SetQuota(r.Context(), id, q)
+	a.respond(w, r, http.StatusOK, t.Quota, err, true)
 }
 
 // createKey returns the new key. This response is the only time it is

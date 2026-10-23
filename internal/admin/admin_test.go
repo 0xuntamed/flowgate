@@ -139,7 +139,24 @@ func TestAdminFlow(t *testing.T) {
 	status, _ = c.do("POST", "/admin/v1/keys/"+uuid.NewString()+"/revoke", "")
 	assert.Equal(t, http.StatusNotFound, status)
 
-	assert.Equal(t, int64(6), c.reloads.Load(), "each successful write reloads the directory")
+	// T3-17: quotas.
+	status, body = c.do("GET", "/admin/v1/tenants/"+id+"/quota", "")
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, `{"tokens_per_minute":null,"burst_tokens":null,"daily_token_cap":null,"max_concurrent":null,`+
+		`"max_queue_depth":1000,"queue_timeout_ms":30000,"default_max_tokens":1024,"max_tokens_limit":null}`,
+		strings.TrimSpace(body), "a new tenant gets the defaults")
+	status, body = c.do("PUT", "/admin/v1/tenants/"+id+"/quota", `{"tokens_per_minute":6000}`)
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, gjson.Get(body, "error.message").Str, "set together")
+	status, body = c.do("PUT", "/admin/v1/tenants/"+id+"/quota",
+		`{"tokens_per_minute":6000,"burst_tokens":10000,"max_concurrent":4,"queue_timeout_ms":5000}`)
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, int64(10_000), gjson.Get(body, "burst_tokens").Int())
+	assert.Equal(t, int64(1000), gjson.Get(body, "max_queue_depth").Int(), "fields left out take the defaults")
+	status, _ = c.do("PUT", "/admin/v1/tenants/"+uuid.NewString()+"/quota", `{}`)
+	assert.Equal(t, http.StatusNotFound, status)
+
+	assert.Equal(t, int64(7), c.reloads.Load(), "each successful write reloads the directory")
 	status, _ = c.do("DELETE", "/admin/v1/tenants", "")
 	assert.Equal(t, http.StatusMethodNotAllowed, status)
 }

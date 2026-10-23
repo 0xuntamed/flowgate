@@ -96,6 +96,46 @@ func TestStore(t *testing.T) {
 	assert.Equal(t, int64(37_500), price.InputPicoUSD)
 }
 
+// T3-17: quota policies live with the tenant and reach the directory.
+func TestQuotaPolicy(t *testing.T) {
+	pool, _ := dbtest.Pool(t)
+	s := NewStore(pool)
+	tn, err := s.CreateTenant(t.Context(), TenantSpec{Name: "team-a"})
+	require.NoError(t, err)
+	assert.Equal(t, DefaultQuota(), tn.Quota, "a new tenant gets the defaults")
+
+	_, err = s.SetQuota(t.Context(), tn.ID, QuotaPolicy{TokensPerMinute: ptr(int64(6_000)), MaxQueueDepth: 10, QueueTimeoutMS: 1, DefaultMaxTokens: 1})
+	assert.ErrorContains(t, err, "set together")
+
+	q := DefaultQuota()
+	q.TokensPerMinute, q.BurstTokens, q.MaxConcurrent, q.MaxTokensLimit = ptr(int64(6_000)), ptr(int64(10_000)), ptr(4), ptr(2_048)
+	got, err := s.SetQuota(t.Context(), tn.ID, q)
+	require.NoError(t, err)
+	assert.Equal(t, q, got.Quota)
+	_, err = s.SetQuota(t.Context(), uuid.New(), q)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	d, err := s.Load(t.Context())
+	require.NoError(t, err)
+	tenants, _, _ := d.Counts()
+	require.Equal(t, 1, tenants)
+	key, _, err := s.CreateKey(t.Context(), tn.ID, "")
+	require.NoError(t, err)
+	_ = key
+	ts, err := s.ListTenants(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, q, ts[0].Quota, "listing carries the policy")
+}
+
+func TestEffectiveMaxTokens(t *testing.T) {
+	q := DefaultQuota()
+	assert.Equal(t, int64(1024), q.EffectiveMaxTokens(0), "no max_tokens: the default")
+	assert.Equal(t, int64(5_000), q.EffectiveMaxTokens(5_000))
+	q.MaxTokensLimit = ptr(2_048)
+	assert.Equal(t, int64(2_048), q.EffectiveMaxTokens(5_000), "capped by the limit (P3-Q3)")
+	assert.Equal(t, int64(1024), q.EffectiveMaxTokens(0))
+}
+
 // T2-07: price entries cannot be changed or removed (MR-4).
 func TestPricesAreAppendOnly(t *testing.T) {
 	pool, _ := dbtest.Pool(t)

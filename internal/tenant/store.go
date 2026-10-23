@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -106,20 +107,29 @@ func (s *Store) CreateTenant(ctx context.Context, spec TenantSpec) (Tenant, erro
 	if err := s.validate(ctx, spec); err != nil {
 		return Tenant{}, err
 	}
-	t := Tenant{ID: uuid.Must(uuid.NewV7()), Name: spec.Name, Weight: 1, PriorityClass: PriorityNormal, AllowedModels: []string{}}
+	id := uuid.Must(uuid.NewV7())
+	weight, class, allowed := 1, PriorityNormal, []string{}
 	if spec.Weight != nil {
-		t.Weight = *spec.Weight
+		weight = *spec.Weight
 	}
 	if spec.PriorityClass != nil {
-		t.PriorityClass = *spec.PriorityClass
+		class = *spec.PriorityClass
 	}
 	if spec.AllowedModels != nil {
-		t.AllowedModels = *spec.AllowedModels
+		allowed = *spec.AllowedModels
 	}
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO tenant (id, name, weight, priority_class, allowed_models) VALUES ($1, $2, $3, $4, $5) RETURNING created_at`,
-		t.ID, t.Name, t.Weight, t.PriorityClass, t.AllowedModels).Scan(&t.CreatedAt)
-	return t, mapErr(err)
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO tenant (id, name, weight, priority_class, allowed_models) VALUES ($1, $2, $3, $4, $5)`,
+			id, spec.Name, weight, class, allowed); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO quota_policy (tenant_id) VALUES ($1)`, id) // the defaults
+		return err
+	})
+	if err != nil {
+		return Tenant{}, mapErr(err)
+	}
+	return s.GetTenant(ctx, id)
 }
 
 // UpdateTenant changes the fields set in spec. The name cannot change.
@@ -130,30 +140,74 @@ func (s *Store) UpdateTenant(ctx context.Context, id uuid.UUID, spec TenantSpec)
 	if err := s.validate(ctx, spec); err != nil {
 		return Tenant{}, err
 	}
-	var t Tenant
-	err := s.pool.QueryRow(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE tenant SET
 			weight = COALESCE($2, weight),
 			priority_class = COALESCE($3, priority_class),
 			allowed_models = COALESCE($4, allowed_models)
-		WHERE id = $1
-		RETURNING id, name, weight, priority_class, allowed_models, created_at`,
-		id, spec.Weight, spec.PriorityClass, spec.AllowedModels,
-	).Scan(&t.ID, &t.Name, &t.Weight, &t.PriorityClass, &t.AllowedModels, &t.CreatedAt)
+		WHERE id = $1`,
+		id, spec.Weight, spec.PriorityClass, spec.AllowedModels)
+	if err != nil {
+		return Tenant{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Tenant{}, ErrNotFound
+	}
+	return s.GetTenant(ctx, id)
+}
+
+// SetQuota replaces a tenant's quota policy; nil limits are unlimited.
+// Requests already admitted keep the policy they were admitted under
+// (FR-QUO-05).
+func (s *Store) SetQuota(ctx context.Context, id uuid.UUID, q QuotaPolicy) (Tenant, error) {
+	if err := q.Validate(); err != nil {
+		return Tenant{}, invalid("%s", strings.ReplaceAll(err.Error(), "\n", "; "))
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE quota_policy SET tokens_per_minute = $2, burst_tokens = $3, daily_token_cap = $4, max_concurrent = $5,
+			max_queue_depth = $6, queue_timeout_ms = $7, default_max_tokens = $8, max_tokens_limit = $9, updated_at = now()
+		WHERE tenant_id = $1`,
+		id, q.TokensPerMinute, q.BurstTokens, q.DailyTokenCap, q.MaxConcurrent, q.MaxQueueDepth, q.QueueTimeoutMS,
+		q.DefaultMaxTokens, q.MaxTokensLimit)
+	if err != nil {
+		return Tenant{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Tenant{}, ErrNotFound
+	}
+	return s.GetTenant(ctx, id)
+}
+
+const tenantSelect = `
+	SELECT t.id, t.name, t.weight, t.priority_class, t.allowed_models, t.created_at,
+		q.tokens_per_minute, q.burst_tokens, q.daily_token_cap, q.max_concurrent, q.max_queue_depth,
+		q.queue_timeout_ms, q.default_max_tokens, q.max_tokens_limit
+	FROM tenant t JOIN quota_policy q ON q.tenant_id = t.id`
+
+func scanTenant(r pgx.CollectableRow) (Tenant, error) {
+	var t Tenant
+	dest := append([]any{&t.ID, &t.Name, &t.Weight, &t.PriorityClass, &t.AllowedModels, &t.CreatedAt}, t.Quota.scan()...)
+	err := r.Scan(dest...)
+	return t, err
+}
+
+// GetTenant returns one tenant with its quota policy.
+func (s *Store) GetTenant(ctx context.Context, id uuid.UUID) (Tenant, error) {
+	rows, err := s.pool.Query(ctx, tenantSelect+` WHERE t.id = $1`, id)
+	if err != nil {
+		return Tenant{}, err
+	}
+	t, err := pgx.CollectExactlyOneRow(rows, scanTenant)
 	return t, mapErr(err)
 }
 
-// ListTenants returns every tenant, by name.
+// ListTenants returns every tenant with its quota policy, by name.
 func (s *Store) ListTenants(ctx context.Context) ([]Tenant, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, name, weight, priority_class, allowed_models, created_at FROM tenant ORDER BY name`)
+	rows, err := s.pool.Query(ctx, tenantSelect+` ORDER BY t.name`)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (Tenant, error) {
-		var t Tenant
-		err := r.Scan(&t.ID, &t.Name, &t.Weight, &t.PriorityClass, &t.AllowedModels, &t.CreatedAt)
-		return t, err
-	})
+	return pgx.CollectRows(rows, scanTenant)
 }
 
 // CreateKey adds a key for a tenant and returns it. This is the only time the

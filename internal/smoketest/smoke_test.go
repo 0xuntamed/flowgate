@@ -68,7 +68,7 @@ func TestStack(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return getJSON(t, gateway+"/readyz", &body) == http.StatusOK && body["postgres"] == "ok"
 		}, 30*time.Second, 500*time.Millisecond, "last /readyz: %v", body)
-		assert.Equal(t, float64(2), body["schema_version"])
+		assert.Equal(t, float64(3), body["schema_version"])
 	})
 
 	mocks := []struct{ name, url, model string }{

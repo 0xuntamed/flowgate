@@ -17,12 +17,13 @@ const (
 
 // Tenant is a team or customer: the unit of quota and billing.
 type Tenant struct {
-	ID            uuid.UUID `json:"id"`
-	Name          string    `json:"name"`
-	Weight        int       `json:"weight"`         // fair share, used from Phase 3
-	PriorityClass string    `json:"priority_class"` // used from Phase 3
-	AllowedModels []string  `json:"allowed_models"` // empty: every alias (FR-TEN-05)
-	CreatedAt     time.Time `json:"created_at"`
+	ID            uuid.UUID   `json:"id"`
+	Name          string      `json:"name"`
+	Weight        int         `json:"weight"`         // fair share, used from Phase 3
+	PriorityClass string      `json:"priority_class"` // used from Phase 3
+	AllowedModels []string    `json:"allowed_models"` // empty: every alias (FR-TEN-05)
+	Quota         QuotaPolicy `json:"quota"`
+	CreatedAt     time.Time   `json:"created_at"`
 }
 
 // Allows reports whether the tenant may use alias.
