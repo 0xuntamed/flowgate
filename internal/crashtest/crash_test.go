@@ -177,7 +177,8 @@ func (r *rig) loadThen(t *testing.T, stop func(*exec.Cmd)) (map[string]time.Time
 	at := time.Now()
 	stop(r.cmd)
 	select {
-	case <-r.exits:
+	case err := <-r.exits:
+		t.Logf("gateway exited: %v", err) // a kill reports an error; SIGTERM should not
 	case <-time.After(30 * time.Second):
 		t.Fatal("the gateway did not exit")
 	}
