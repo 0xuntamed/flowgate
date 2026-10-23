@@ -11,7 +11,11 @@
 // It must stay pure (spec 14.2 and 16.2). internal/archtest enforces this.
 package sched
 
-import "github.com/0xuntamed/flowgate/internal/limiter"
+import (
+	"slices"
+
+	"github.com/0xuntamed/flowgate/internal/limiter"
+)
 
 // TenantID identifies a tenant. Tenants are always visited in sorted order.
 type TenantID string
@@ -192,46 +196,275 @@ type queue struct {
 	deficit int64
 }
 
-// effectiveClass is a request's class after aging (spec 9.3).
-func (s *State) effectiveClass(r *request) Class {
-	panic("not implemented")
-}
-
 // New returns a scheduler with cfg at time now.
 func New(cfg Config, now int64) *State {
-	panic("not implemented")
+	s := &State{now: now, tenants: map[TenantID]*tenant{}, pools: map[PoolID]*poolState{}, reqs: map[uint64]*request{}}
+	s.configure(cfg)
+	return s
 }
 
 // Step moves time to now, applies ev and returns what to do. An earlier now
 // is treated as the last one.
 func (s *State) Step(now int64, ev Event) []Action {
-	panic("not implemented")
+	s.now = max(now, s.now)
+	acts := s.expire(nil)
+	switch ev := ev.(type) {
+	case Submit:
+		acts = s.submit(ev, acts)
+	case Done:
+		s.finish(ev.ID, ev.Actual)
+	case Cancel:
+		s.cancel(ev.ID)
+	case Configure:
+		s.configure(ev.Config)
+	case SeedDaily:
+		s.tenant(ev.Tenant).daily.Seed(s.now, ev.Used)
+	case Tick:
+	}
+	for _, id := range s.poolIDs {
+		acts = s.dispatch(s.pools[id], acts)
+	}
+	return acts
 }
 
 // NextDeadline is when the next queue timeout or aging step falls due, if
 // any request is queued. The caller sends a Tick then.
 func (s *State) NextDeadline() (int64, bool) {
-	panic("not implemented")
+	var next int64
+	found := false
+	consider := func(t int64) {
+		if !found || t < next {
+			next, found = t, true
+		}
+	}
+	for _, pid := range s.poolIDs {
+		p := s.pools[pid]
+		for _, tid := range s.order {
+			q := p.queues[tid]
+			if q == nil || len(q.reqs) == 0 {
+				continue
+			}
+			// Each queue is oldest first, so its head times out and ages first.
+			h := q.reqs[0]
+			consider(h.arrived + h.t.cfg.QueueTimeoutMs)
+			if s.cfg.AgingAfterMs > 0 && s.effectiveClass(h) < High {
+				steps := (s.now - h.arrived) / s.cfg.AgingAfterMs
+				consider(h.arrived + (steps+1)*s.cfg.AgingAfterMs)
+			}
+		}
+	}
+	return next, found
+}
+
+func (s *State) configure(cfg Config) {
+	s.cfg = cfg
+	for _, tc := range cfg.Tenants {
+		s.setTenant(tc)
+	}
+	for _, pc := range cfg.Pools {
+		if p, ok := s.pools[pc.ID]; ok {
+			p.cfg = pc
+			continue
+		}
+		s.pools[pc.ID] = &poolState{cfg: pc, queues: map[TenantID]*queue{}}
+		s.poolIDs = insertSorted(s.poolIDs, pc.ID)
+	}
+}
+
+// setTenant applies a tenant's configuration. An existing bucket keeps its
+// level, clamped to the new capacity.
+func (s *State) setTenant(tc TenantConfig) *tenant {
+	if t, ok := s.tenants[tc.ID]; ok {
+		t.bucket.SetPolicy(tc.Quota, s.now)
+		t.daily.Cap = tc.DailyCap
+		t.cfg = tc
+		return t
+	}
+	t := &tenant{cfg: tc, bucket: limiter.NewBucket(tc.Quota, s.now), daily: limiter.Daily{Cap: tc.DailyCap}}
+	s.tenants[tc.ID] = t
+	s.order = insertSorted(s.order, tc.ID)
+	return t
+}
+
+// tenant returns a known tenant, or adds one with the default settings.
+func (s *State) tenant(id TenantID) *tenant {
+	if t, ok := s.tenants[id]; ok {
+		return t
+	}
+	tc := s.cfg.Default
+	tc.ID, tc.Name = id, string(id)
+	return s.setTenant(tc)
+}
+
+// submit admits a request: quota before capacity (FR-QUO-07). Each check
+// gives back what the earlier ones reserved.
+func (s *State) submit(ev Submit, acts []Action) []Action {
+	if _, dup := s.reqs[ev.ID]; dup {
+		return acts
+	}
+	reject := func(status int, code string, retryAfterMs int64, permanent bool) []Action {
+		return append(acts, Action{Kind: Reject, ID: ev.ID, At: s.now, Status: status, Code: code,
+			RetryAfterMs: retryAfterMs, Permanent: permanent})
+	}
+	p, ok := s.pools[ev.Pool]
+	if !ok {
+		return reject(503, CodeNoBackend, 0, false)
+	}
+	t := s.tenant(ev.Tenant)
+	day := s.now / limiter.DayMs
+	if (!t.cfg.Quota.Unlimited() && ev.Tokens > t.cfg.Quota.BurstTokens) || (t.cfg.DailyCap > 0 && ev.Tokens > t.cfg.DailyCap) {
+		return reject(429, CodeTooLarge, 0, true)
+	}
+	if ok, retry := t.daily.Reserve(s.now, ev.Tokens); !ok {
+		return reject(429, CodeDailyQuota, retry, false)
+	}
+	if d := t.bucket.Reserve(s.now, ev.Tokens); !d.OK {
+		t.daily.Settle(s.now, day, ev.Tokens, 0)
+		return reject(429, CodeRateLimit, d.RetryAfterMs, false)
+	}
+	if t.queued >= t.cfg.MaxQueueDepth {
+		t.bucket.Settle(s.now, ev.Tokens, 0)
+		t.daily.Settle(s.now, day, ev.Tokens, 0)
+		return reject(503, CodeQueueFull, 1000, false)
+	}
+	s.seq++
+	r := &request{id: ev.ID, seq: s.seq, t: t, pool: p, tokens: ev.Tokens, arrived: s.now}
+	s.reqs[ev.ID] = r
+	q := p.queue(t)
+	q.reqs = append(q.reqs, r)
+	t.queued++
+	return acts
+}
+
+// finish settles a running request and frees its slot.
+func (s *State) finish(id uint64, actual int64) {
+	r := s.reqs[id]
+	if r == nil || !r.running {
+		return
+	}
+	r.t.bucket.Settle(s.now, r.tokens, actual)
+	r.t.daily.Settle(s.now, r.arrived/limiter.DayMs, r.tokens, actual)
+	r.t.running--
+	r.pool.running--
+	delete(s.reqs, id)
+}
+
+// cancel removes a queued request with its whole reservation back, or ends a
+// running one with no tokens.
+func (s *State) cancel(id uint64) {
+	r := s.reqs[id]
+	switch {
+	case r == nil:
+	case r.running:
+		s.finish(id, 0)
+	default:
+		q := r.pool.queues[r.t.cfg.ID]
+		for i, x := range q.reqs {
+			if x == r {
+				q.reqs = append(q.reqs[:i], q.reqs[i+1:]...)
+				break
+			}
+		}
+		s.dequeued(q, r)
+	}
+}
+
+// expire sheds every queued request that has waited its queue timeout
+// (FR-SCH-05).
+func (s *State) expire(acts []Action) []Action {
+	for _, pid := range s.poolIDs {
+		p := s.pools[pid]
+		for _, tid := range s.order {
+			q := p.queues[tid]
+			for q != nil && len(q.reqs) > 0 && s.now-q.reqs[0].arrived >= q.t.cfg.QueueTimeoutMs {
+				r := q.reqs[0]
+				q.reqs = q.reqs[1:]
+				s.dequeued(q, r)
+				acts = append(acts, Action{Kind: Shed, ID: r.id, At: s.now, QueueWaitMs: s.now - r.arrived,
+					Status: 503, Code: CodeQueueTimeout, RetryAfterMs: 1000})
+			}
+		}
+	}
+	return acts
+}
+
+// dequeued gives a request removed from its queue its reservation back.
+func (s *State) dequeued(q *queue, r *request) {
+	r.t.bucket.Settle(s.now, r.tokens, 0)
+	r.t.daily.Settle(s.now, r.arrived/limiter.DayMs, r.tokens, 0)
+	r.t.queued--
+	delete(s.reqs, r.id)
+	if len(q.reqs) == 0 {
+		q.deficit = 0
+	}
+}
+
+// effectiveClass is a request's class after aging (spec 9.3).
+func (s *State) effectiveClass(r *request) Class {
+	c := r.t.cfg.Class
+	if s.cfg.AgingAfterMs > 0 {
+		c += Class(min((s.now-r.arrived)/s.cfg.AgingAfterMs, int64(High)))
+	}
+	return min(c, High)
+}
+
+func (p *poolState) queue(t *tenant) *queue {
+	q, ok := p.queues[t.cfg.ID]
+	if !ok {
+		q = &queue{t: t}
+		p.queues[t.cfg.ID] = q
+	}
+	return q
+}
+
+func insertSorted[T ~string](xs []T, x T) []T {
+	i, _ := slices.BinarySearch(xs, x)
+	return slices.Insert(xs, i, x)
 }
 
 // Tenants returns every tenant the scheduler knows, sorted.
-func (s *State) Tenants() []TenantID { panic("not implemented") }
+func (s *State) Tenants() []TenantID { return slices.Clone(s.order) }
 
 // Name returns a tenant's name, for metrics.
-func (s *State) Name(t TenantID) string { panic("not implemented") }
+func (s *State) Name(t TenantID) string {
+	if tn, ok := s.tenants[t]; ok {
+		return tn.cfg.Name
+	}
+	return ""
+}
 
 // Queued returns a tenant's queued requests, across pools.
-func (s *State) Queued(t TenantID) int { panic("not implemented") }
+func (s *State) Queued(t TenantID) int {
+	if tn, ok := s.tenants[t]; ok {
+		return tn.queued
+	}
+	return 0
+}
 
 // Running returns a tenant's running requests, across pools.
-func (s *State) Running(t TenantID) int { panic("not implemented") }
+func (s *State) Running(t TenantID) int {
+	if tn, ok := s.tenants[t]; ok {
+		return tn.running
+	}
+	return 0
+}
 
 // Pools returns every pool, sorted.
-func (s *State) Pools() []PoolID { panic("not implemented") }
+func (s *State) Pools() []PoolID { return slices.Clone(s.poolIDs) }
 
 // PoolRunning returns the running requests of a pool.
-func (s *State) PoolRunning(p PoolID) int { panic("not implemented") }
+func (s *State) PoolRunning(p PoolID) int {
+	if ps, ok := s.pools[p]; ok {
+		return ps.running
+	}
+	return 0
+}
 
 // BucketLevel returns a tenant's bucket level now, or false if it is
 // unlimited.
-func (s *State) BucketLevel(t TenantID) (int64, bool) { panic("not implemented") }
+func (s *State) BucketLevel(t TenantID) (int64, bool) {
+	if tn, ok := s.tenants[t]; ok {
+		return tn.bucket.Level(s.now)
+	}
+	return 0, false
+}
