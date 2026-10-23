@@ -15,7 +15,7 @@ func TestDailyCap(t *testing.T) {
 	assert.True(t, ok)
 	ok, retry := d.Reserve(day+20, 500)
 	assert.False(t, ok, "600 + 500 passes the cap of 1,000")
-	assert.Equal(t, DayMs-20, retry, "until the next UTC midnight")
+	assert.Equal(t, int64(DayMs-20), retry, "until the next UTC midnight")
 
 	d.Settle(day+30, day/DayMs, 600, 100) // used 100 of the 600
 	assert.Equal(t, int64(100), d.Used(day+30))
