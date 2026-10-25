@@ -33,7 +33,7 @@ func TestMetrics(t *testing.T) {
 	assert.Equal(t, uint64(1), g.histogram(t, "flowgate_upstream_ttft_seconds", map[string]string{"model": "chat-large"}).GetSampleCount())
 	assert.Equal(t, uint64(1), g.histogram(t, "flowgate_proxy_overhead_seconds", nil).GetSampleCount())
 	assert.Equal(t, uint64(2), g.histogram(t, "flowgate_request_duration_seconds", map[string]string{"model": "chat-large", "outcome": "completed"}).GetSampleCount())
-	assert.Equal(t, float64(0), g.counter(t, "flowgate_inflight", nil))
+	assert.Equal(t, float64(0), g.counter(t, "flowgate_http_inflight", nil))
 }
 
 // T1-13: request IDs, and which headers reach the backend.

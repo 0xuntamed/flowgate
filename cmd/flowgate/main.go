@@ -1,6 +1,7 @@
 // Command flowgate is the inference gateway. It authenticates tenants,
-// proxies the OpenAI chat API to one static backend, records every request
-// in the usage ledger, and serves the admin API, health and metrics.
+// enforces their quotas, schedules their requests fairly, proxies the OpenAI
+// chat API to one static backend, records every request in the usage ledger,
+// and serves the admin API, health and metrics.
 //
 //	flowgate [serve] [flags]
 //	flowgate migrate up|status [flags]
@@ -31,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/0xuntamed/flowgate/internal/admin"
+	"github.com/0xuntamed/flowgate/internal/admission"
 	"github.com/0xuntamed/flowgate/internal/edge"
 	"github.com/0xuntamed/flowgate/internal/platform/config"
 	"github.com/0xuntamed/flowgate/internal/platform/db"
@@ -38,6 +40,7 @@ import (
 	"github.com/0xuntamed/flowgate/internal/platform/logging"
 	"github.com/0xuntamed/flowgate/internal/platform/migrate"
 	"github.com/0xuntamed/flowgate/internal/record"
+	"github.com/0xuntamed/flowgate/internal/sched"
 	"github.com/0xuntamed/flowgate/internal/tenant"
 	"github.com/0xuntamed/flowgate/migrations"
 )
@@ -75,6 +78,13 @@ type options struct {
 	LedgerBatch      int           `env:"LEDGER_BATCH" default:"500" usage:"ledger rows per insert"`
 	LedgerFlushEvery time.Duration `env:"LEDGER_FLUSH_EVERY" default:"1s" usage:"the longest a ledger row waits to be written"`
 	LedgerHighWater  int           `env:"LEDGER_HIGH_WATER_PERMILLE" default:"800" usage:"ledger buffer fill (thousandths) above which new requests get 503"`
+
+	// Scheduler settings, until Phase 4's config snapshots (P3-Q4).
+	SchedPolicy     string        `env:"SCHED_POLICY" default:"drr" usage:"scheduling policy: drr, or fifo for the baseline (FR-SCH-12)"`
+	SchedQuantum    int64         `env:"SCHED_QUANTUM" default:"4096" usage:"DRR quantum, in tokens per unit of tenant weight"`
+	SchedAgingAfter time.Duration `env:"SCHED_AGING_AFTER" default:"10s" usage:"a queued request moves up one priority class per this much waiting; 0 turns aging off"`
+	PoolMaxInflight int           `env:"POOL_MAX_INFLIGHT" default:"512" usage:"requests the backend runs at once; more wait in their tenants' queues"`
+	AdmissionBuffer int           `env:"ADMISSION_BUFFER" default:"4096" usage:"events waiting for the admission loop before senders wait"`
 }
 
 func (o options) Validate() error {
@@ -91,7 +101,26 @@ func (o options) Validate() error {
 	if o.LedgerHighWater < 1 || o.LedgerHighWater > 1000 {
 		p.Add("LEDGER_HIGH_WATER_PERMILLE must be 1 to 1000")
 	}
+	if o.SchedPolicy != string(sched.DRR) && o.SchedPolicy != string(sched.FIFO) {
+		p.Add("SCHED_POLICY must be drr or fifo")
+	}
+	if o.SchedQuantum < 1 || o.SchedQuantum > 1_000_000_000 {
+		p.Add("SCHED_QUANTUM must be 1 to 1,000,000,000 tokens")
+	}
+	if o.SchedAgingAfter < 0 || (o.SchedAgingAfter > 0 && o.SchedAgingAfter < time.Millisecond) {
+		p.Add("SCHED_AGING_AFTER must be 0 (off) or at least 1ms")
+	}
+	if o.PoolMaxInflight < 1 || o.AdmissionBuffer < 1 {
+		p.Add("POOL_MAX_INFLIGHT and ADMISSION_BUFFER must be at least 1")
+	}
 	return p.Err()
+}
+
+func (o options) schedSettings() admission.Settings {
+	return admission.Settings{
+		Policy: sched.Policy(o.SchedPolicy), QuantumTokens: o.SchedQuantum, AgingAfterMs: o.SchedAgingAfter.Milliseconds(),
+		PoolMaxInflight: o.PoolMaxInflight, EventBuffer: o.AdmissionBuffer,
+	}
 }
 
 func (o options) edgeConfig() edge.Config {
@@ -207,16 +236,40 @@ func serve(ctx context.Context, opts options, up edge.Upstream, adminHash *[32]b
 	mon := db.NewMonitor(db.PoolChecker{Pool: pool}, log)
 	go mon.Run(ctx)
 
-	store := tenant.NewStore(pool)
-	loader := tenant.NewLoader(store, log, reg, opts.DirectoryRefresh)
-	go loader.Run(ctx)
 	ledger := record.PG{Pool: pool}
 	writer := record.NewWriter(ledger, record.WriterConfig{
 		Buffer: opts.LedgerBuffer, Batch: opts.LedgerBatch, FlushEvery: opts.LedgerFlushEvery,
 	}, log, reg)
 	go writer.Run()
 
-	apis := []mounter{edge.New(opts.edgeConfig(), up, loader.Current, writer, log, reg)}
+	// The admission loop outlives ctx: requests still open at shutdown need
+	// it to be dispatched and settled. It stops after the server has.
+	adm := admission.New(opts.schedSettings(), reg)
+	admCtx, stopAdm := context.WithCancel(context.Background())
+	defer stopAdm()
+	go adm.Run(admCtx)
+
+	// Each snapshot reaches the scheduler before any request sees it. Before
+	// the first, the daily caps are seeded from the ledger, so a restart does
+	// not reset them (FR-QUO-04); until that works, nothing is served.
+	store := tenant.NewStore(pool)
+	loader := tenant.NewLoader(store, log, reg, opts.DirectoryRefresh)
+	seeded := false
+	loader.OnLoad(func(ctx context.Context, d *tenant.Directory) error {
+		adm.Configure(d)
+		if !seeded {
+			used, err := ledger.UsedSince(ctx, time.Now().UTC().Truncate(24*time.Hour))
+			if err != nil {
+				return fmt.Errorf("today's token usage: %w", err)
+			}
+			adm.SeedDaily(used)
+			seeded = true
+		}
+		return nil
+	})
+	go loader.Run(ctx)
+
+	apis := []mounter{edge.New(opts.edgeConfig(), up, loader.Current, adm, writer, log, reg)}
 	if adminHash != nil {
 		apis = append(apis, admin.New(store, ledger, loader.LoadNow, *adminHash, log))
 	}
@@ -241,6 +294,7 @@ func serve(ctx context.Context, opts options, up edge.Upstream, adminHash *[32]b
 	}
 	log.Info("listening", "addr", ln.Addr().String(), "version", version, "backend", opts.BackendURL)
 	serveErr := httpserver.Serve(ctx, log, ln, newRouter(loader.Ready, details, reg, apis...), opts.ShutdownTimeout)
+	stopAdm()
 
 	// Every request has ended; write the ledger rows still buffered.
 	fctx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)

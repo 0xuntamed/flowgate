@@ -48,6 +48,10 @@ type reqRecord struct {
 	gotOutput                      bool // tokens reached the client
 	ttft, upstreamTTFT             time.Duration
 	promptEstimate                 int64
+	reserved                       int64  // tokens reserved at admission (FR-TOK-02)
+	admitted                       bool   // dispatched by the scheduler: Done is owed
+	admissionID                    uint64 // the scheduler's ID, for Done
+	queueWaitMs                    int64
 	completionChars                int64
 	promptTokens, completionTokens int64 // -1 until known
 	usageFromBackend               bool
@@ -70,9 +74,9 @@ func (h *Handler) observe(next http.Handler) http.Handler {
 			promptTokens: -1, completionTokens: -1,
 		}
 		w.Header().Set(headerRequestID, rec.id)
-		h.m.inflight.Inc()
+		h.m.httpInflight.Inc()
 		defer func() {
-			h.m.inflight.Dec()
+			h.m.httpInflight.Dec()
 			p := recover()
 			if p != nil && p != http.ErrAbortHandler {
 				rec.status, rec.outcome = http.StatusInternalServerError, outcomeFailed
@@ -129,6 +133,10 @@ func (h *Handler) finish(r *http.Request, rec *reqRecord) {
 	total := time.Since(rec.start)
 	if rec.chat && rec.tenant != nil {
 		h.settleTokens(rec)
+		if rec.admitted {
+			// The ledger row's tokens, so the two always agree (INV-8).
+			h.adm.Done(rec.admissionID, max(rec.promptTokens, 0)+max(rec.completionTokens, 0))
+		}
 	}
 	attrs := []slog.Attr{
 		slog.String("request_id", rec.id),
@@ -163,6 +171,9 @@ func (h *Handler) finish(r *http.Request, rec *reqRecord) {
 		if rec.ttft > 0 {
 			attrs = append(attrs, slog.Float64("ttft_ms", ms(rec.ttft)), slog.Float64("upstream_ttft_ms", ms(rec.upstreamTTFT)),
 				slog.Float64("overhead_ms", ms(rec.ttft-rec.upstreamTTFT)))
+		}
+		if rec.reserved > 0 {
+			attrs = append(attrs, slog.Int64("reserved_tokens", rec.reserved), slog.Int64("queue_ms", rec.queueWaitMs))
 		}
 		if rec.promptTokens >= 0 {
 			attrs = append(attrs, slog.Int64("prompt_tokens", rec.promptTokens), slog.Int64("completion_tokens", rec.completionTokens),
@@ -208,7 +219,7 @@ func (h *Handler) row(rec *reqRecord, total time.Duration) record.Row {
 		TenantID: rec.tenant.ID, RequestID: rec.uuid, ClientRequestID: rec.clientID,
 		ModelAlias: rec.alias, Backend: rec.backend, BackendModel: rec.backendModel, Stream: rec.stream,
 		StatusCode: rec.status, Outcome: rec.outcome, ErrorCode: rec.errCode,
-		ArrivedAt: rec.start, TotalMS: int(total.Milliseconds()),
+		ArrivedAt: rec.start, QueueWaitMS: int(rec.queueWaitMs), TotalMS: int(total.Milliseconds()),
 	}
 	if rec.ttft > 0 {
 		v := int(rec.ttft.Milliseconds())

@@ -16,7 +16,7 @@ type metrics struct {
 	estimateError *prometheus.HistogramVec
 	authFailures  *prometheus.CounterVec
 	unpriced      *prometheus.CounterVec
-	inflight      prometheus.Gauge
+	httpInflight  prometheus.Gauge
 }
 
 var (
@@ -65,11 +65,13 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		unpriced: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "flowgate_unpriced_requests_total", Help: "Requests with tokens but no price for their model alias; their cost is NULL.",
 		}, []string{"model"}),
-		inflight: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "flowgate_inflight", Help: "Requests the edge is serving now.",
+		// flowgate_inflight{pool} is the scheduler's: requests running on a
+		// pool. This one also counts requests waiting in a queue.
+		httpInflight: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "flowgate_http_inflight", Help: "Requests the edge is serving now, queued or running.",
 		}),
 	}
 	reg.MustRegister(m.requests, m.tokens, m.duration, m.ttft, m.upstreamTTFT, m.overhead, m.chunkForward,
-		m.estimateError, m.authFailures, m.unpriced, m.inflight)
+		m.estimateError, m.authFailures, m.unpriced, m.httpInflight)
 	return m
 }

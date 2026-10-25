@@ -60,7 +60,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, rec, invalid(http.StatusNotFound, "model_not_found", fmt.Sprintf("the model %q does not exist", rec.alias)))
 		return
 	}
-	rec.model, rec.backend, rec.backendModel = alias, h.up.Name, alias.BackendModel
+	rec.model, rec.backendModel = alias, alias.BackendModel
 	rec.promptEstimate = tokens.Estimator{CharsPerTokenMilli: alias.CharsPerTokenMilli}.Prompt(messageTexts(body))
 
 	// Shed new work before the ledger buffer is full, so no row is ever
@@ -83,6 +83,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !h.admit(w, r, rec, body) {
+		return
+	}
 	if rec.stream {
 		h.proxyStream(w, r, rec, out, clientUsage)
 	} else {
@@ -151,7 +154,6 @@ func (h *Handler) proxyJSON(w http.ResponseWriter, r *http.Request, rec *reqReco
 	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set(headerBackend, h.up.Name)
-	w.Header().Set(headerQueueMs, "0") // no queue until the Phase 3 scheduler
 	w.WriteHeader(http.StatusOK)
 	rec.gotOutput = true
 	if _, err := w.Write(data); err != nil && r.Context().Err() != nil {

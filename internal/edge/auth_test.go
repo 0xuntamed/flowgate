@@ -60,7 +60,7 @@ func TestUnknownPathsNeedAKeyToo(t *testing.T) {
 
 // Before the first directory load, nothing can be authenticated: 503.
 func TestNotReadyBeforeTheDirectoryLoads(t *testing.T) {
-	g := startGateway(t, "http://127.0.0.1:1", func(_ *Config, _ *Upstream, dir **tenant.Directory) { *dir = nil })
+	g := startGateway(t, "http://127.0.0.1:1", withDirectory(nil))
 	resp := post(t, t.Context(), g.url, streamBody)
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 	assert.Equal(t, "1", resp.Header.Get("Retry-After"))

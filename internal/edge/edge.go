@@ -2,12 +2,15 @@
 // the SSE proxy and the middleware around them (spec 7.1).
 //
 // A request is authenticated against the tenant directory, its model alias
-// resolved and allow-listed, then forwarded to the one static backend. Its
-// ledger row is written when it ends. Quotas, the scheduler and routing slot
-// in between in later phases.
+// resolved and allow-listed, and its tokens reserved. The admission loop
+// checks the tenant's quotas and queues it until the scheduler gives it a
+// slot; then it is forwarded to the one static backend. When it ends, its
+// ledger row is written and its reservation settled to the same tokens.
+// Routing comes in Phase 4.
 package edge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,7 +21,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/0xuntamed/flowgate/internal/admission"
 	"github.com/0xuntamed/flowgate/internal/record"
+	"github.com/0xuntamed/flowgate/internal/sched"
 	"github.com/0xuntamed/flowgate/internal/tenant"
 )
 
@@ -63,11 +68,20 @@ type Ledger interface {
 	Fill() float64 // how full its buffer is, 0 to 1
 }
 
+// Admitter decides whether and when a request runs: the admission loop.
+type Admitter interface {
+	// Admit waits for the request's action. After a Dispatch, Done is owed.
+	Admit(ctx context.Context, r admission.Request) (sched.Action, error)
+	// Done settles a dispatched request with the tokens of its ledger row.
+	Done(id uint64, actual int64)
+}
+
 // Handler serves the /v1 API.
 type Handler struct {
 	cfg    Config
 	up     Upstream
 	dir    func() *tenant.Directory // nil until the first load
+	adm    Admitter
 	ledger Ledger
 	log    *slog.Logger
 	client *http.Client
@@ -75,8 +89,9 @@ type Handler struct {
 }
 
 // New returns a Handler. Its metrics are registered on reg.
-func New(cfg Config, up Upstream, dir func() *tenant.Directory, ledger Ledger, log *slog.Logger, reg prometheus.Registerer) *Handler {
-	return &Handler{cfg: cfg, up: up, dir: dir, ledger: ledger, log: log, client: newClient(), m: newMetrics(reg)}
+func New(cfg Config, up Upstream, dir func() *tenant.Directory, adm Admitter, ledger Ledger, log *slog.Logger,
+	reg prometheus.Registerer) *Handler {
+	return &Handler{cfg: cfg, up: up, dir: dir, adm: adm, ledger: ledger, log: log, client: newClient(), m: newMetrics(reg)}
 }
 
 // Mount adds the /v1 routes to r. Every /v1 request, including unknown

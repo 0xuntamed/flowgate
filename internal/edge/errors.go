@@ -14,7 +14,9 @@ const (
 	outcomeFailedMidstream  = "failed_midstream"
 	outcomeRejectedAuth     = "rejected_auth"
 	outcomeRejectedInvalid  = "rejected_invalid"
+	outcomeRejectedQuota    = "rejected_quota"
 	outcomeRejectedCapacity = "rejected_capacity"
+	outcomeShed             = "shed"
 )
 
 // apiError is an error in the OpenAI format (FR-EDG-10), with the outcome it
@@ -36,6 +38,13 @@ func invalid(status int, code, message string) apiError {
 func unauthorized(message string) apiError {
 	return apiError{status: http.StatusUnauthorized, typ: "invalid_request_error", code: "invalid_api_key", message: message,
 		outcome: outcomeRejectedAuth}
+}
+
+// quota is the tenant's own quota: 429, Rejected_Quota (FR-QUO-02, 07). With
+// this type, the OpenAI clients raise RateLimitError.
+func quota(code, message string) apiError {
+	return apiError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: code, message: message,
+		outcome: outcomeRejectedQuota}
 }
 
 // capacity is system load, never the tenant's own quota: 503,

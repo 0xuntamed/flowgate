@@ -21,8 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/0xuntamed/flowgate/internal/admission"
 	"github.com/0xuntamed/flowgate/internal/mockbackend"
 	"github.com/0xuntamed/flowgate/internal/record"
+	"github.com/0xuntamed/flowgate/internal/sched"
 	"github.com/0xuntamed/flowgate/internal/tenant"
 )
 
@@ -68,16 +70,20 @@ var (
 	keyA, _, hashA   = tenant.NewKey()
 	keyB, _, hashB   = tenant.NewKey()
 	revokedKey, _, _ = tenant.NewKey()
-	teamA            = tenant.Tenant{ID: uuid.New(), Name: "team-a"}
-	teamB            = tenant.Tenant{ID: uuid.New(), Name: "team-b", AllowedModels: []string{"chat-small"}}
-	priceLarge       = tenant.Price{Alias: "chat-large", InputPicoUSD: 500_000, OutputPicoUSD: 1_500_000,
+	teamA            = tenant.Tenant{ID: uuid.New(), Name: "team-a", Weight: 1, PriorityClass: tenant.PriorityNormal, Quota: tenant.DefaultQuota()}
+	teamB            = tenant.Tenant{ID: uuid.New(), Name: "team-b", Weight: 1, PriorityClass: tenant.PriorityNormal, Quota: tenant.DefaultQuota(),
+		AllowedModels: []string{"chat-small"}}
+	priceLarge = tenant.Price{Alias: "chat-large", InputPicoUSD: 500_000, OutputPicoUSD: 1_500_000,
 		EffectiveFrom: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 )
 
-func testDirectory() *tenant.Directory {
+func testDirectory(tenants ...tenant.Tenant) *tenant.Directory {
+	if tenants == nil {
+		tenants = []tenant.Tenant{teamA, teamB}
+	}
 	revoked := time.Now()
 	return tenant.NewDirectory(
-		[]tenant.Tenant{teamA, teamB},
+		tenants,
 		[]tenant.Key{
 			{TenantID: teamA.ID, Hash: hashA},
 			{TenantID: teamB.ID, Hash: hashB},
@@ -126,34 +132,63 @@ func (f *fakeLedger) all() []record.Row {
 type gateway struct {
 	url    string
 	h      *Handler
+	adm    *admission.Loop
 	reg    *prometheus.Registry
 	logs   *syncBuffer
 	ledger *fakeLedger
 	dir    *tenant.Directory
 }
 
-type gatewayOption func(cfg *Config, up *Upstream, dir **tenant.Directory)
+// gatewaySetup is what options can change before the gateway starts.
+type gatewaySetup struct {
+	cfg   Config
+	up    Upstream
+	dir   *tenant.Directory
+	sched admission.Settings
+}
+
+type gatewayOption func(*gatewaySetup)
 
 func withConfig(f func(*Config)) gatewayOption {
-	return func(cfg *Config, _ *Upstream, _ **tenant.Directory) { f(cfg) }
+	return func(s *gatewaySetup) { f(&s.cfg) }
 }
 
 func withBackendKey(key string) gatewayOption {
-	return func(_ *Config, up *Upstream, _ **tenant.Directory) { up.APIKey = key }
+	return func(s *gatewaySetup) { s.up.APIKey = key }
+}
+
+// withTenants serves these tenants instead of team-a and team-b. A tenant
+// with team-a's or team-b's ID gets keyA or keyB.
+func withTenants(ts ...tenant.Tenant) gatewayOption {
+	return func(s *gatewaySetup) { s.dir = testDirectory(ts...) }
+}
+
+func withDirectory(d *tenant.Directory) gatewayOption {
+	return func(s *gatewaySetup) { s.dir = d }
+}
+
+func withSched(f func(*admission.Settings)) gatewayOption {
+	return func(s *gatewaySetup) { f(&s.sched) }
 }
 
 func startGateway(t *testing.T, backendURL string, opts ...gatewayOption) *gateway {
 	t.Helper()
-	cfg := testConfig()
 	up, err := NewUpstream(backendURL, "")
 	require.NoError(t, err)
-	dir := testDirectory()
+	s := gatewaySetup{cfg: testConfig(), up: up, dir: testDirectory(), sched: admission.Settings{
+		Policy: sched.DRR, QuantumTokens: 4096, AgingAfterMs: 10_000, PoolMaxInflight: 512, EventBuffer: 1024,
+	}}
 	for _, o := range opts {
-		o(&cfg, &up, &dir)
+		o(&s)
 	}
 
-	g := &gateway{reg: prometheus.NewRegistry(), logs: &syncBuffer{}, ledger: &fakeLedger{}, dir: dir}
-	g.h = New(cfg, up, func() *tenant.Directory { return g.dir }, g.ledger, slog.New(slog.NewJSONHandler(g.logs, nil)), g.reg)
+	g := &gateway{reg: prometheus.NewRegistry(), logs: &syncBuffer{}, ledger: &fakeLedger{}, dir: s.dir}
+	g.adm = admission.New(s.sched, g.reg)
+	g.adm.Configure(s.dir)
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	go g.adm.Run(ctx)
+	g.h = New(s.cfg, s.up, func() *tenant.Directory { return g.dir }, g.adm, g.ledger, slog.New(slog.NewJSONHandler(g.logs, nil)), g.reg)
 	r := chi.NewRouter()
 	g.h.Mount(r)
 	ts := httptest.NewServer(r)
