@@ -148,3 +148,23 @@ func (p PG) Usage(ctx context.Context, q UsageQuery) ([]UsageRow, error) {
 		return u, err
 	})
 }
+
+// UsedSince returns each tenant's tokens (prompt plus completion) in rows
+// that arrived at or after since. The admission loop seeds the daily cap
+// with it at startup (FR-QUO-04).
+func (p PG) UsedSince(ctx context.Context, since time.Time) (map[uuid.UUID]int64, error) {
+	rows, err := p.Pool.Query(ctx, `
+		SELECT tenant_id, (COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0))::int8
+		FROM request_record WHERE arrived_at >= $1 GROUP BY tenant_id`, since)
+	if err != nil {
+		return nil, err
+	}
+	used := map[uuid.UUID]int64{}
+	var id uuid.UUID
+	var n int64
+	_, err = pgx.ForEachRow(rows, []any{&id, &n}, func() error {
+		used[id] = n
+		return nil
+	})
+	return used, err
+}

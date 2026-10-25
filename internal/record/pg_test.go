@@ -88,3 +88,30 @@ func TestPG(t *testing.T) {
 	assert.Equal(t, int64(0), none[0].Requests, "To is exclusive and From inclusive")
 	assert.Equal(t, "0", none[0].CostPicoUSD)
 }
+
+// FR-QUO-04: today's usage per tenant, for the daily cap at startup.
+func TestUsedSince(t *testing.T) {
+	pool, _ := dbtest.Pool(t)
+	store := tenant.NewStore(pool)
+	a, err := store.CreateTenant(t.Context(), tenant.TenantSpec{Name: "team-a"})
+	require.NoError(t, err)
+	b, err := store.CreateTenant(t.Context(), tenant.TenantSpec{Name: "team-b"})
+	require.NoError(t, err)
+	pg := PG{Pool: pool}
+
+	midnight := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
+	row := func(id uuid.UUID, at time.Time, prompt, completion *int64) Row {
+		return Row{TenantID: id, RequestID: uuid.Must(uuid.NewV7()), ModelAlias: "chat-large", StatusCode: 200, Outcome: "completed",
+			PromptTokens: prompt, CompletionTokens: completion, ArrivedAt: at}
+	}
+	require.NoError(t, pg.Insert(t.Context(), []Row{
+		row(a.ID, midnight.Add(-time.Second), p64(1000), p64(1000)), // yesterday
+		row(a.ID, midnight, p64(10), p64(20)),
+		row(a.ID, midnight.Add(time.Hour), p64(1), p64(2)),
+		row(a.ID, midnight.Add(2*time.Hour), nil, nil), // rejected: no tokens
+		row(b.ID, midnight.Add(-time.Hour), p64(5), p64(5)),
+	}))
+	used, err := pg.UsedSince(t.Context(), midnight)
+	require.NoError(t, err)
+	assert.Equal(t, map[uuid.UUID]int64{a.ID: 33}, used, "team-b used nothing today")
+}
