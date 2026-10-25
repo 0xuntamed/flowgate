@@ -1,6 +1,7 @@
 package tenant
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -143,4 +144,38 @@ func TestLoader(t *testing.T) {
 	second := NewDirectory(nil, nil, nil, nil, time.Now())
 	src.set(second, nil)
 	require.Eventually(t, func() bool { return l.Current() == second }, time.Second, time.Millisecond)
+}
+
+// OnLoad sees each snapshot before requests do; if it fails, the last one
+// stays.
+func TestLoaderOnLoad(t *testing.T) {
+	first, _, _ := sample()
+	src := &fakeSource{d: first}
+	l := NewLoader(src, slog.New(slog.DiscardHandler), prometheus.NewRegistry(), time.Hour)
+	var seen []*Directory
+	fail := false
+	l.OnLoad(func(_ context.Context, d *Directory) error {
+		assert.NotSame(t, d, l.Current(), "runs before the swap")
+		seen = append(seen, d)
+		if fail {
+			return errors.New("cannot seed")
+		}
+		return nil
+	})
+	require.NoError(t, l.LoadNow(t.Context()))
+	assert.Same(t, first, l.Current())
+
+	second := NewDirectory(nil, nil, nil, nil, time.Now())
+	src.set(second, nil)
+	fail = true
+	assert.Error(t, l.LoadNow(t.Context()))
+	assert.Same(t, first, l.Current(), "a failed OnLoad keeps the last directory")
+	assert.Equal(t, []*Directory{first, second}, seen)
+}
+
+func TestTenantsAreSorted(t *testing.T) {
+	d, _, _ := sample()
+	ts := d.Tenants()
+	require.Len(t, ts, 2)
+	assert.Negative(t, bytes.Compare(ts[0].ID[:], ts[1].ID[:]))
 }

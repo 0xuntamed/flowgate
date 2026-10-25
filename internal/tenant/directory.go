@@ -1,6 +1,7 @@
 package tenant
 
 import (
+	"bytes"
 	"slices"
 	"sort"
 	"time"
@@ -138,6 +139,16 @@ func (d *Directory) AllowedAliases(t *Tenant) []string {
 			out = append(out, n)
 		}
 	}
+	return out
+}
+
+// Tenants returns every tenant, sorted by ID.
+func (d *Directory) Tenants() []*Tenant {
+	out := make([]*Tenant, 0, len(d.tenants))
+	for _, t := range d.tenants {
+		out = append(out, t)
+	}
+	slices.SortFunc(out, func(a, b *Tenant) int { return bytes.Compare(a.ID[:], b.ID[:]) })
 	return out
 }
 

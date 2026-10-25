@@ -27,7 +27,13 @@ type Loader struct {
 	loadMu  sync.Mutex // one load at a time
 	failing bool
 	errors  prometheus.Counter
+	onLoad  func(context.Context, *Directory) error
 }
+
+// OnLoad makes fn run on each new snapshot before it is swapped in, so what
+// fn sets up is in place before any request sees the snapshot. If fn fails,
+// the load fails and the last snapshot stays. Call it before Run.
+func (l *Loader) OnLoad(fn func(context.Context, *Directory) error) { l.onLoad = fn }
 
 // NewLoader returns a loader. Its metrics are registered on reg.
 func NewLoader(src Source, log *slog.Logger, reg prometheus.Registerer, every time.Duration) *Loader {
@@ -75,6 +81,9 @@ func (l *Loader) LoadNow(ctx context.Context) error {
 	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	d, err := l.src.Load(lctx)
+	if err == nil && l.onLoad != nil {
+		err = l.onLoad(lctx, d)
+	}
 	if err != nil {
 		l.errors.Inc()
 		if !l.failing && ctx.Err() == nil {
