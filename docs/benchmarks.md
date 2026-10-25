@@ -176,3 +176,14 @@ go test -count=1 -run TestRevocationReachesTheLoader -v ./internal/tenant
 - **Ledger load:** 6,215 rows were written in 65 flushes, 23 ms each on average, with no flush errors and no waits for buffer room.
 
 **Commands:** as in Phase 1, with `-api-key <tenant key>` on the gateway run. Each gateway run has its own tenant, created through the admin API.
+
+## Phase 3
+
+### Clock resolution on the dev machine (affects NFR-01 and NFR-04 above)
+
+**Result:** on the Phase 1 machine, Go's `time.Now` moves in steps of **0.37 to 0.50 ms** (five runs of `clockStep` in `internal/edge`, 2026-10-25). On Linux in Docker the step is under a microsecond. The Windows step is the system timer tick, which depends on what other programs ask for (0.5 to 15.6 ms).
+
+**What it means:**
+- **Sub-millisecond numbers measured on Windows are rounded to ticks.** A chunk forward that spans two ticks reads as about 1 ms whatever it really took. The Phase 1 and 2 p99s for chunk forwarding (0.81 to 0.94 ms) and proxy overhead (0.74 to 1.29 ms) are within a tick or two of the true value. They show the gateway is near the targets, not by how much.
+- **`TestNoBuffering`'s 1 ms check failed here** in at least 5 of 30 runs, in each of two batches (95 to 98% of chunks read as at most 1 ms, against 99%), with no code change. It now skips itself when the clock steps by more than 50 µs, and Linux CI enforces it: 20 of 20 runs passed with `-race` in `golang:1.26.2`.
+- **Phase 7** reruns the overhead benchmarks on Linux for exact numbers.

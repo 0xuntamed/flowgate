@@ -163,6 +163,12 @@ func TestNoBuffering(t *testing.T) {
 		require.NoError(t, err)
 		h := g.histogram(t, "flowgate_chunk_forward_seconds", nil)
 		require.GreaterOrEqual(t, h.GetSampleCount(), uint64(100))
+		if step := clockStep(); step > 50*time.Microsecond {
+			// A forward that spans two ticks reads as two ticks, whatever it
+			// really took. Linux CI checks the bound.
+			t.Skipf("time.Now steps every %v here, too coarse to time 1 ms (%.0f%% read as at most 1 ms)",
+				step, 100*fractionAtMost(h, 0.001))
+		}
 		assert.GreaterOrEqual(t, fractionAtMost(h, 0.001), 0.99)
 	})
 }

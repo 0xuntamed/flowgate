@@ -357,6 +357,25 @@ func fractionAtMost(h *dto.Histogram, le float64) float64 {
 	return 1
 }
 
+// clockStep is the smallest step time.Now takes, measured over 50 ms. On
+// Linux it is well under a microsecond; on Windows it is the system timer
+// tick, 0.5 to 15.6 ms.
+func clockStep() time.Duration {
+	start := time.Now()
+	last, step, steps := start, 50*time.Millisecond, 0
+	for time.Since(start) < 50*time.Millisecond {
+		n := time.Now()
+		if !n.After(last) {
+			continue
+		}
+		if steps++; steps > 1 { // the first step began mid-tick
+			step = min(step, n.Sub(last))
+		}
+		last = n
+	}
+	return step
+}
+
 // recv waits up to 5 s for a value from ch.
 func recv[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
