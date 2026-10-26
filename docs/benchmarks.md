@@ -138,6 +138,7 @@ go test -count=1 -run TestClientDisconnectCancelsUpstream -v ./internal/edge
 | 2026-10-22 | 16 | 8,959 | 8,673 | 286 (3.2%) | 113 ms |
 | 2026-10-22 | 16 | 9,284 | 8,883 | 401 (4.3%) | 149 ms |
 | 2026-10-22 | 16 | 7,290 | 7,103 | 187 (2.6%) | 70 ms |
+| 2026-10-26 (Phase 3 gateway) | 16 | 8,601 | 8,367 | 234 (2.7%) | 89 ms |
 
 **The documented loss window:** a hard kill loses the rows of requests that finished in the last flush interval: **at most 1 s plus one insert** (1.027 s measured). Under load the window is shorter, because 500-row batches fill before the 1 s timer fires; at about 2,500 requests/s that's 70 to 150 ms. A graceful stop (SIGTERM) loses nothing; that variant runs in CI on Linux. Phase 7 closes the window with the local spool (FR-LED-05).
 
@@ -187,3 +188,85 @@ go test -count=1 -run TestRevocationReachesTheLoader -v ./internal/tenant
 - **Sub-millisecond numbers measured on Windows are rounded to ticks.** A chunk forward that spans two ticks reads as about 1 ms whatever it really took. The Phase 1 and 2 p99s for chunk forwarding (0.81 to 0.94 ms) and proxy overhead (0.74 to 1.29 ms) are within a tick or two of the true value. They show the gateway is near the targets, not by how much.
 - **`TestNoBuffering`'s 1 ms check failed here** in at least 5 of 30 runs, in each of two batches (95 to 98% of chunks read as at most 1 ms, against 99%), with no code change. It now skips itself when the clock steps by more than 50 µs, and Linux CI enforces it: 20 of 20 runs passed with `-race` in `golang:1.26.2`.
 - **Phase 7** reruns the overhead benchmarks on Linux for exact numbers.
+
+### Overhead with the scheduler (NFR-01, NFR-04)
+
+**Setup:** the Phase 2 setup at 100 streams (mock with 50 ms to first token and 50 tok/s, 50 tokens, 60 s measured), 2026-10-25. The Phase 3 gateway (`cf3c0f2`) admits every request through the scheduler: a round trip to the admission loop's goroutine before the backend call, and a `Done` after it. Its settings were the defaults (512 pool slots, so nothing waited, and no token limits). It alternated with the Phase 2 gateway (`2b00e87`) under the same conditions, with Docker Desktop and Postgres running.
+
+| Run | Gateway | TTFT p50 | TTFT p99 | Overhead p50 | Overhead p99 | Chunk forward p99 |
+|---|---|---|---|---|---|---|
+| 1 (disturbed) | Phase 2 | 52.6 ms | 88.2 ms | 0.057 ms | 1.32 ms | 0.99 ms |
+| 1 (disturbed) | Phase 3 | 51.7 ms | 96.7 ms | 0.061 ms | 1.66 ms | 0.95 ms |
+| 2 | Phase 2 | 51.0 ms | 67.5 ms | 0.056 ms | 0.74 ms | 0.79 ms |
+| 2 | Phase 3 | 50.9 ms | 54.6 ms | 0.061 ms | 0.75 ms | 0.69 ms |
+| 3 | Phase 2 | 51.1 ms | 98.8 ms | 0.056 ms | 0.75 ms | 0.85 ms |
+| 3 | Phase 3 | 51.0 ms | 85.0 ms | 0.059 ms | 0.95 ms | 0.83 ms |
+
+**Reading the results:**
+
+- **Run 1 doesn't count.** A Go build ran on the same cores during it. Runs 2 and 3 had nothing else running.
+- **The scheduler adds about 0.004 ms at overhead p50** (0.056 ms to 0.059 to 0.061 ms, in every pair).
+- **At p99, the difference is below what this machine can measure.** Runs 2 and 3 give 0.74 and 0.75 ms for Phase 2, and 0.75 and 0.95 ms for Phase 3. They're within a tick or two of the 0.37 to 0.50 ms clock step above. NFR-01 (under 5 ms) and NFR-04 (chunk forward p99 under 1 ms) still hold.
+- **Every request went through the scheduler:** `flowgate_queue_wait_seconds_count` was 6,249 in run 3, the same as the overhead histogram's count, including warm-up. `flowgate_admission_backlog` and `flowgate_inflight{pool="static"}` were 0 afterward.
+- **The client-side TTFT p99 is noise,** as in Phase 2: it moves between 55 and 99 ms.
+
+**Commands:** as in Phase 2, run by a script that starts each gateway with `FLOWGATE_LISTEN_ADDR=127.0.0.1:18080`, makes a tenant and key through the admin API, then runs:
+
+```bash
+loadgen -url http://127.0.0.1:18080 -api-key <key> -concurrency 100 -duration 60s -completion-tokens 50 -scrape http://127.0.0.1:18080/metrics -json
+```
+
+### Fairness on a virtual clock (T3-12)
+
+**Setup:** `TestFairness` in `internal/sched`, 2026-10-26. Tenant A sends 1,000 requests at once, each taking 2 s. Tenant B sends 10 requests of 50 tokens, one every 10 s from t = 1 s, each taking 0.2 s. The pool runs 8 at a time. Both tenants have weight 1 and class `normal`. The bound for DRR is one of A's service times (2 s): a slot frees within that time, and B should win it.
+
+| Case | A's requests | Quantum | Aging | B's p99 wait, fifo | B's p99 wait, drr |
+|---|---|---|---|---|---|
+| Large requests | 8,000 tokens | 256 | off | 249,000 ms | **1,200 ms** |
+| Large requests, aging on | 8,000 tokens | 256 | 10 s | 249,000 ms | **1,200 ms** |
+| Small requests | 150 tokens | 256 | off | 249,000 ms | **1,200 ms** |
+| Small requests, old quantum | 150 tokens | 4,096 | off | 249,000 ms | 5,400 ms |
+
+A's p99 wait is 246,000 ms under fifo and 246,200 ms under drr in every case. A's backlog takes as long either way; DRR changes only who waits.
+
+**Before D-12,** two cases broke the bound:
+- **With aging on, B's p99 was 11,200 ms.** Aging counted from each request's arrival, so after 10 s A's backlog was `high` and B's new requests were still `normal`. Now a tenant ages only while it goes unserved, and A is served every 2 s.
+- **With the old quantum of 4,096, B's p99 is 5,400 ms.** A keeps its turn while its deficit covers a request, so it takes 27 of its 150-token requests in a row, more than 3 rounds of 8 slots. With 256, A's turn is 1 or 2 requests.
+
+**Command:** `go test -race -count=1 -run TestFairness -v ./internal/sched`
+
+### Live fairness: a noisy neighbor (FR-SCH-02, FR-SCH-03, D-12)
+
+**Setup:** the Phase 1 machine, 2026-10-25 and 26. The mock's time to first token is 50 ms and it decodes at 50 tok/s, as above. The gateway has 20 pool slots (`FLOWGATE_POOL_MAX_INFLIGHT=20`), and its other settings are the defaults. Two tenants with default quotas (weight 1, class `normal`, no token limits, 30 s queue timeout) run at once, each with its own loadgen: 10 s warm-up, then 90 s measured.
+- **Flood:** 200 streams of 100 tokens. Each reserves 154 tokens and takes about 2 s, so the pool serves about 10 requests a second and the flood keeps about 180 queued.
+- **Light:** 4 streams of 10 tokens. Each reserves 64 tokens.
+- **Idle:** the light tenant alone, for 60 s.
+
+| Gateway | Policy | Light TTFT p50 | Light TTFT p90 | Light TTFT p99 | Light requests | Flood TTFT p50 | Flood requests |
+|---|---|---|---|---|---|---|---|
+| `cf3c0f2` | fifo | 18,784 ms | 19,877 ms | 20,006 ms | 19 | 18,359 ms | 895 |
+| `cf3c0f2` | drr | 10,276 ms | 11,398 ms | 11,542 ms | 37 | 18,377 ms | 887 |
+| `cf3c0f2` | drr, aging off | 2,162 ms | 3,416 ms | 3,569 ms | 143 | 18,647 ms | 876 |
+| D-12 | fifo | 18,591 ms | 19,686 ms | 19,798 ms | 19 | 18,395 ms | 895 |
+| D-12 | drr | **192 ms** | **305 ms** | **537 ms** | 922 | 21,241 ms | 779 |
+| D-12 | light alone | 51 ms | 53 ms | 78 ms | 1,031 | | |
+
+**Reading the results:**
+
+- **Before D-12, DRR was only half a fix** (10.3 s p50 against 18.8 s with fifo). Two things held the light tenant back:
+  - **Aging** counted from each request's arrival. The flood's backlog waits about 18 s, so after 10 s its requests were `high` and the light tenant's new ones were still `normal`. The light tenant then waited until its own requests had aged too. With aging off, the light p50 fell to 2.2 s.
+  - **The quantum of 4,096** let the flood take 26 slots in a row (4,096 ÷ 154) while it kept its turn. Slots free about every 0.1 s, so that is 2 to 3 s, which matches the 2.2 s p50 and 3.6 s p99 with aging off.
+- **With D-12, the light tenant waits for about one free slot:** 192 ms p50 against 51 ms alone. It can't go lower while the pool is full, because a slot has to free first. It completed 922 requests, against 1,031 alone.
+- **The flood pays for it.** Its TTFT rose from 18.4 to 21.2 s, and it completed 779 requests instead of 895, because the light tenant now gets its share of the slots.
+- **fifo is the same before and after** (18.6 to 18.8 s p50), as it should be: it ignores classes and the quantum.
+- **D-12's gateway** was built from the D-12 change before its last edit, which matters only for a tenant above a lowered `max_concurrent`. None was here.
+
+**Commands:** a script starts the mock with `MOCK_MAX_CONCURRENT_DECODES=2000 MOCK_TTFT_BASE_MS=50 MOCK_TTFT_PER_PROMPT_TOKEN_US=0 MOCK_DECODE_TPS=50`, then for each policy starts the gateway with `FLOWGATE_SCHED_POLICY=<policy> FLOWGATE_POOL_MAX_INFLIGHT=20` (plus `FLOWGATE_SCHED_AGING_AFTER=0` for "aging off"), makes the two tenants and keys through the admin API, and runs both at once:
+
+```bash
+loadgen -url http://127.0.0.1:18080 -api-key <flood key> -concurrency 200 -duration 90s -warmup 10s -completion-tokens 100 -json
+```
+
+```bash
+loadgen -url http://127.0.0.1:18080 -api-key <light key> -concurrency 4 -duration 90s -warmup 10s -completion-tokens 10 -json
+```
