@@ -65,7 +65,7 @@ func TestRunAgainstMock(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	set := mockbackend.Settings{
-		Seed: 1, Models: []string{"model-v1"}, DecodeTPS: 1000, MaxConcurrentDecodes: 16,
+		Seed: 1, Models: []string{"model-v1"}, DecodeTPS: 200, MaxConcurrentDecodes: 16,
 		KVCapacityTokens: 65536, KVOverridePermille: -1, CompletionMin: 1, CompletionMax: 1,
 	}
 	mock := httptest.NewServer(mockbackend.New(ctx, set, slog.New(slog.DiscardHandler)).Handler())
@@ -78,7 +78,9 @@ func TestRunAgainstMock(t *testing.T) {
 	assert.Equal(t, res.Requests, res.TTFT.Count)
 	assert.Equal(t, res.Requests, res.Total.Count)
 	assert.Equal(t, 4*res.Requests, res.Gap.Count, "4 gaps between 5 tokens")
-	assert.InDelta(t, 1.0, res.Gap.P50, 0.5, "1000 tok/s is a 1 ms gap")
+	// The mock sends every token that is due when it wakes, so a late wake
+	// shortens the gaps after it. 5 ms gaps leave room for that under -race.
+	assert.InDelta(t, 5.0, res.Gap.P50, 2.5, "200 tok/s is a 5 ms gap")
 }
 
 func TestRunCountsErrors(t *testing.T) {
