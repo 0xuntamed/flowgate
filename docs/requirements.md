@@ -479,8 +479,8 @@ erDiagram
 | ID | Requirement |
 |---|---|
 | FR-SCH-01 | The scheduler has **one queue per (tenant, backend pool)**. Each pool is an independent dispatch domain. A request's pool is fixed at admission (FR-RTE-02). Per-tenant limits (`max_concurrent`, `max_queue_depth`) count across all pools. |
-| FR-SCH-02 | Fair dispatch uses **weighted deficit round robin (DRR)** across the tenants of a pool. The cost of a request is its **reserved tokens**. The quantum per unit of `weight` is a snapshot setting (default 4,096 tokens). Deficit top-up is **arithmetic** (section 9.1), so one dispatch decision costs O(tenants), not O(cost ÷ quantum). |
-| FR-SCH-03 | Priority classes: `high`, `normal`, `low`. **Strict priority** between classes, DRR within a class. Priority is per tenant; **aging** is per request: it moves a waiting request up one class after a set wait time, to stop starvation. A tenant takes part in the DRR ring of its **head request's effective class** (section 9.3). |
+| FR-SCH-02 | Fair dispatch uses **weighted deficit round robin (DRR)** across the tenants of a pool. The cost of a request is its **reserved tokens**. The quantum per unit of `weight` is a snapshot setting (default 256 tokens). Deficit top-up is **arithmetic** (section 9.1), so one dispatch decision costs O(tenants), not O(cost ÷ quantum). |
+| FR-SCH-03 | Priority classes: `high`, `normal`, `low`. **Strict priority** between classes, DRR within a class. Priority is per tenant; **aging** is per request: it moves a waiting request up one class for each set interval its tenant goes unserved, to stop starvation. A tenant takes part in the DRR ring of its **head request's effective class** (section 9.3). |
 | FR-SCH-04 | Each backend pool has a **concurrency limit**. A request is dispatched only if its pool has capacity. A full pool never blocks a tenant's requests for other pools. |
 | FR-SCH-05 | Each tenant has a `max_queue_depth` and `queue_timeout_ms`. If the queue is full, reject at once with `503`. If a request waits too long, **shed** it with `503`. |
 | FR-SCH-06 | Every rejection has a clear **reason code**: `queue_full`, `queue_timeout`, `pressure_shed`, `no_backend`. |
@@ -656,7 +656,8 @@ The last case can **never** succeed, so the edge returns `request_exceeds_quota_
 DRR runs separately in each backend pool (FR-SCH-01). For each tenant `i` with weight `w_i` in a pool:
 
 - A tenant is **eligible** if its queue is not empty and it is under `max_concurrent`. Ineligible tenants are skipped and receive no quantum, so they cannot save up.
-- Each round, add `quantum × w_i` to each eligible tenant's **deficit counter**. `quantum` is a snapshot setting (default 4,096 tokens per unit of weight).
+- Each round, add `quantum × w_i` to each eligible tenant's **deficit counter**. `quantum` is a snapshot setting (default 256 tokens per unit of weight).
+- **Keep the quantum near the size of a typical request.** A tenant keeps its turn while its deficit covers its head request, so with a full pool it takes a quantum's worth of slots in a row as they free up. A quantum far above its requests makes the other tenants wait for all of them. The arithmetic top-up makes a small quantum cost nothing extra (D-12).
 - Dispatch head-of-queue requests while `deficit ≥ cost` (cost = reserved tokens, or 0 for a retry, FR-SCH-11). Subtract the cost on dispatch.
 - If a tenant's queue is empty, reset its deficit to 0 (no saving up).
 - **Arithmetic top-up.** If no eligible tenant in the class can afford its head request, do not loop round by round. Compute `k = min over eligible tenants of ceil((cost_i − deficit_i) ÷ (quantum × w_i))` and add `k × quantum × w_i` to every eligible tenant at once. This skips the rounds in which nobody could dispatch, so one decision costs O(tenants).
@@ -669,6 +670,8 @@ Tenant A sends 100 large requests. Tenant B sends 1 small request. With a plain 
 ### 9.3 Aging
 
 If a request waits longer than `aging_after_ms` in class `low`, treat it as `normal`. After another interval, treat it as `high`. A request is never promoted above `high`.
+
+**Waiting counts only while the tenant is starving.** A request's wait for aging starts at the latest of its arrival, its tenant's last dispatch in that pool, and the last time its tenant came back under `max_concurrent`. A tenant that is being served, or is held back by its own limit, is not starving. Otherwise a backlog that waits longer than `aging_after_ms` would rise above the new requests of the other tenants in its class, and undo DRR (D-12).
 
 Each request has an **effective class**: its tenant's class, raised by aging. A tenant's queue is ordered by arrival, so its head request always has the highest effective class in that queue. The tenant takes part in the DRR ring of that class, so one deficit counter per tenant is enough. Shedding (section 10) uses the effective class, so aged requests are protected.
 
@@ -815,6 +818,7 @@ flowgate/
 │  ├─ tokens/              # tokenizer + estimation + settlement
 │  ├─ limiter/             # token bucket. PURE. Injected clock.
 │  ├─ sched/               # scheduler core. PURE. Step(state,event,now).
+│  ├─ admission/           # the one goroutine that owns sched's state: event channel, timer, metrics
 │  ├─ route/               # weighted pick, canary, failover, circuit breaker
 │  ├─ health/              # probes, vLLM metrics scrape, pressure score
 │  ├─ record/              # ledger writer, trace writer, spool
@@ -1023,13 +1027,13 @@ After Phase 7, choose any of these:
 
 ## 19. Decision log
 
-These decisions were made on 2026-10-22 to close gaps found in v1.0. Each one is already applied in the sections listed.
+D-1 to D-8 were made on 2026-10-22 to close gaps found in v1.0. Later entries record each phase plan's approved answers (D-11 on 2026-10-25) and approved changes found while building a phase (D-12 on 2026-10-26). Each one is already applied in the sections listed.
 
 | ID | Gap | Decision | Applied in |
 |---|---|---|---|
 | D-1 | The request state diagram had no path for `queue_full`, `no_backend`, invalid requests, cancellation before the first token, or a failure before the first token with no retry left. | Added `Rejected_Invalid`, `Rejected_Capacity` and a final `Failed` (502). `Cancelled` can be reached from Queued, Running and Streaming. A retry goes to the front of its tenant's queue, keeps its reservation, costs 0 in DRR, and keeps its original arrival time for `queue_timeout`. | 5.4, FR-SCH-11 |
-| D-2 | The DRR flowchart could loop forever and cost O(cost ÷ quantum) per decision. | Only eligible tenants take part, and blocked tenants get no quantum. Top-up adds k rounds at once. The quantum is a snapshot setting (default 4,096 tokens per unit of weight). | FR-SCH-02, 7.5 flowchart, 9.1 |
-| D-3 | Priority is per tenant, but aging is per request. | One FIFO queue and one deficit per tenant. The tenant joins the DRR ring of its head request's effective class. Classes are strict priority. Shedding uses the effective class. | FR-SCH-03, 9.3, 10 |
+| D-2 | The DRR flowchart could loop forever and cost O(cost ÷ quantum) per decision. | Only eligible tenants take part, and blocked tenants get no quantum. Top-up adds k rounds at once. The quantum is a snapshot setting (default 4,096 tokens per unit of weight; D-12 lowers it to 256). | FR-SCH-02, 7.5 flowchart, 9.1 |
+| D-3 | Priority is per tenant, but aging is per request. | One FIFO queue and one deficit per tenant. The tenant joins the DRR ring of its head request's effective class. Classes are strict priority. Shedding uses the effective class. (D-12: aging counts only while the tenant goes unserved.) | FR-SCH-03, 9.3, 10 |
 | D-4 | The pool had to be known before dispatch, and the failover scope was undefined. | The route hash picks the pool at admission. There is one queue per (tenant, pool), with DRR per pool. Retries stay in the pool. Only `primary_failover` routes fall back to the next pool. | 5.3, FR-SCH-01, FR-SCH-04, FR-RTE-02, FR-RTE-05 |
 | D-5 | Auth failures have no tenant, and the source of `request_id` was unclear. | The gateway generates a UUIDv7 `request_id`. Idempotency guards against batch-writer retries and spool replay. A client's `X-Request-Id` is stored as `client_request_id`. Auth failures go to metrics and logs only. | 6 (ER), FR-LED-01, FR-LED-02, Phase 2 |
 | D-6 | The demo baseline needs FIFO, but no requirement defined it. | `scheduler.policy` (`drr` or `fifo`) is a snapshot setting. Null quota fields mean unlimited. | FR-SCH-12, FR-QUO-09, 9.5, Phase 6 |
@@ -1037,3 +1041,5 @@ These decisions were made on 2026-10-22 to close gaps found in v1.0. Each one is
 | D-8 | `-race` needs cgo and `gcc` on Windows. | Develop on native Windows with MinGW-w64 `gcc` and Docker Desktop. Linux CI is the final authority. | 14.1 |
 | D-9 | Phase 0 plan (`docs/plans/phase-0.md`) added packages to the layout. | Approved: `internal/backendmodel` (pure, shared by the mock and replay), `internal/mockbackend`, `internal/archtest`, `internal/smoketest`, `deploy/`, `docs/plans/`. Bootstrap config lives in `internal/platform/config`, apart from the policy snapshots in `internal/config`. | 14.2, 16.2 |
 | D-10 | Phase 2 plan (`docs/plans/phase-2.md`, P2-Q1 to P2-Q8). | Tenants, aliases and prices live in plain tables loaded into a 2 s directory snapshot until Phase 4 config versions; keys stay outside versions. Tokens are estimated with chars ÷ k per alias. A nearly full ledger buffer sheds new requests with 503 `ledger_backpressure`; rows are never dropped. The admin key is configured by its SHA-256. An unpriced alias records NULL cost. `request_record` has `PRIMARY KEY (tenant_id, request_id)`, no `id`, `backend` as text, plus `usage_estimated`, `status_code` and `error_code`. `/readyz` waits for the first directory load. See ADR-0005. | 5.4, 6 (ER), FR-LED-01 to 04 |
+| D-11 | Phase 3 plan (`docs/plans/phase-3.md`, P3-Q1 to P3-Q7). | `sched.State` owns the buckets, so admission, dispatch and settlement are one event sequence. A new `internal/admission` package runs it in one goroutine. A reservation caps `max_tokens` at the tenant's `max_tokens_limit` without changing the body. Scheduler settings are environment variables until Phase 4. The daily cap lives in memory, seeded from the ledger at startup. Buckets are per process (R-1). Retry placement waits for Phase 4's failover. Quotas live in a `quota_policy` table. The edge's in-flight gauge becomes `flowgate_http_inflight`, leaving `flowgate_inflight{pool}` to the scheduler. See ADR-0006. | 14.2 |
+| D-12 | The Phase 3 live fairness benchmark: under a flood, a quiet tenant's TTFT stayed at 10.3 s p50 with DRR (18.8 s with FIFO). Aging lifted the flood's backlog above the quiet tenant's new requests of the same class, and a 4,096-token quantum let the flood take 26 slots in a row. | Aging counts only while a tenant goes unserved: from the latest of the request's arrival, its tenant's last dispatch in the pool, and the last time the tenant came back under `max_concurrent`. The default quantum is 256 tokens. See ADR-0006 and `docs/benchmarks.md`. | FR-SCH-02, FR-SCH-03, 9.1, 9.3 |

@@ -17,6 +17,7 @@ func (s *State) dispatch(p *poolState, acts []Action) []Action {
 		}
 		q := p.queues[r.t.cfg.ID]
 		q.reqs = q.reqs[1:]
+		q.since = s.now
 		if len(q.reqs) == 0 {
 			q.deficit = 0 // no saving up (spec 9.1)
 		}
@@ -32,7 +33,12 @@ func (s *State) dispatch(p *poolState, acts []Action) []Action {
 // eligible reports whether a tenant may start another request: its queue in
 // this pool is not empty and it is under max_concurrent across pools.
 func eligible(q *queue) bool {
-	return q != nil && len(q.reqs) > 0 && (q.t.cfg.MaxConcurrent == 0 || q.t.running < q.t.cfg.MaxConcurrent)
+	return q != nil && len(q.reqs) > 0 && !atLimit(q.t)
+}
+
+// atLimit reports whether a tenant runs its max_concurrent requests.
+func atLimit(t *tenant) bool {
+	return t.cfg.MaxConcurrent > 0 && t.running >= t.cfg.MaxConcurrent
 }
 
 // pickFIFO returns the oldest head among eligible tenants (spec 9.5).
@@ -54,7 +60,7 @@ func (s *State) pickDRR(p *poolState) *request {
 	for class := High; class >= Low; class-- {
 		var ring []*queue
 		for _, tid := range s.order {
-			if q := p.queues[tid]; eligible(q) && s.effectiveClass(q.reqs[0]) == class {
+			if q := p.queues[tid]; eligible(q) && s.effectiveClass(q) == class {
 				ring = append(ring, q)
 			}
 		}

@@ -151,11 +151,11 @@ docs/decisions/0006-limiter-and-scheduler.md
 - **Dispatch per pool:**
   - **Eligibility:** a tenant is eligible if its queue in the pool is not empty and it is under `max_concurrent`, counted across pools.
   - **Classes:** strict priority between classes, and DRR inside a class, over eligible tenants in sorted ID order.
-  - **Deficit and quantum:** one deficit per `(tenant, pool)`. The quantum is per unit of weight (default 4,096).
+  - **Deficit and quantum:** one deficit per `(tenant, pool)`. The quantum is per unit of weight (default 256; 4,096 until D-12).
   - **Top-up:** arithmetic, adding k rounds at once (section 9.1). Ineligible tenants get no quantum, and an empty queue resets the deficit.
   - **Serving:** a tenant is served while it can afford its head request, then the pointer moves on.
   - **Pool limit:** one pool, the static backend, with `FLOWGATE_POOL_MAX_INFLIGHT` slots. Phase 4 adds real pools.
-- **Aging** (section 9.3): a request's effective class goes up one level per `aging_after_ms` waited, at most to `high`. The tenant joins the ring of its head request's class.
+- **Aging** (section 9.3): a request's effective class goes up one level per `aging_after_ms` its tenant goes unserved (D-12), at most to `high`. The tenant joins the ring of its head request's class.
 - **Queue timeout:** a request that has waited `queue_timeout_ms` is shed with `Shed queue_timeout` (503), and its reservation is refunded.
 - **`fifo` policy** (FR-SCH-12, section 9.5): one queue per pool in arrival order. A request whose tenant is at `max_concurrent` is skipped.
 - **Deadlines:** `NextDeadline()` returns the earliest queue timeout or aging step, which is when the loop should send a `Tick`.
@@ -201,7 +201,7 @@ One goroutine owns `sched.State` (FR-SCH-09). Events arrive on a bounded channel
 | Key | Default |
 |---|---|
 | `FLOWGATE_SCHED_POLICY` | `drr` (or `fifo`) |
-| `FLOWGATE_SCHED_QUANTUM` | 4096 tokens per unit of weight |
+| `FLOWGATE_SCHED_QUANTUM` | 256 tokens per unit of weight (D-12) |
 | `FLOWGATE_SCHED_AGING_AFTER` | 10 s |
 | `FLOWGATE_POOL_MAX_INFLIGHT` | 512 |
 
@@ -249,11 +249,11 @@ INSERT INTO quota_policy (tenant_id) SELECT id FROM tenant; -- existing tenants 
 | T3-05 | `sched` admission order: too large, daily, bucket, queue full; each releases or keeps its reservation correctly | FR-QUO-07, FR-SCH-05, 06 |
 | T3-06 | Over `max_concurrent`, requests queue rather than get 429; the pool limit holds; queue timeout sheds and refunds; Cancel while queued refunds and never dispatches | FR-QUO-03, FR-SCH-04, 05 |
 | T3-07 | DRR: dispatched tokens follow 2:1 weights within a stated bound; arithmetic top-up matches a slow, round-by-round reference DRR; an empty queue resets the deficit; ineligible tenants don't save up | FR-SCH-02 |
-| T3-08 | Priority and aging: high before normal before low; `low` becomes `normal` after `aging_after`, then `high` after twice that, and never higher | FR-SCH-03 |
+| T3-08 | Priority and aging: high before normal before low; `low` becomes `normal` after `aging_after`, then `high` after twice that, and never higher; a tenant that is being served, or held back by its own `max_concurrent`, does not age (D-12) | FR-SCH-03 |
 | T3-09 | `fifo`: strict arrival order across tenants; a tenant at `max_concurrent` is skipped | FR-SCH-12 |
 | T3-10 | Property test (`rapid`) on random event sequences: running per tenant ≤ `max_concurrent`, running per pool ≤ its limit, exactly one terminal action per request, conservation through settle, unknown IDs ignored | INV-4, INV-5, INV-6, INV-1 |
 | T3-11 | **Determinism:** one fixed event list (thousands of events, both policies) run 100 times gives identical actions | INV-7, FR-SCH-08 |
-| T3-12 | **Fairness (virtual clock):** tenant A sends 1,000 large requests, tenant B sends 10 small ones. Under `fifo`, B's p99 wait is high; under `drr` it stays below the stated bound (the longest service time of A's requests). Both numbers go in `benchmarks.md`. | Acceptance |
+| T3-12 | **Fairness (virtual clock):** tenant A sends 1,000 large requests, tenant B sends 10 small ones. Under `fifo`, B's p99 wait is high; under `drr` it stays below the stated bound (the longest service time of A's requests), also with aging on and with small requests for A (D-12). Both numbers go in `benchmarks.md`. | Acceptance |
 | T3-13 | `Configure`: new weights and limits apply to waiting requests, never to running ones; levels are kept and clamped | FR-QUO-05 |
 | T3-14 | Admission loop: Admit waits for dispatch; ctx ending while queued sends Cancel and refunds; Done frees the slot for the next request; the timer sheds on time; the channel is bounded | FR-SCH-09, NFR-09 |
 | T3-15 | Edge: every row of table 4.7 (status, code, `Retry-After`, ledger outcome); a real `X-Flowgate-Queue-Ms`; reservation from `max_tokens`, the default and the limit | FR-TOK-02, FR-QUO-02, 07 |

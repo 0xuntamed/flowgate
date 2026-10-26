@@ -2,6 +2,7 @@ package sched
 
 import (
 	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -154,12 +155,58 @@ func TestAging(t *testing.T) {
 
 	s = setup(0)
 	q := s.pools[pool].queues[tc]
-	assert.Equal(t, Low, s.effectiveClass(q.reqs[0]))
+	assert.Equal(t, Low, s.effectiveClass(q))
 	assert.Empty(t, s.Step(10_000, Tick{}))
-	assert.Equal(t, High, s.effectiveClass(q.reqs[0]), "never above high")
+	assert.Equal(t, High, s.effectiveClass(q), "never above high")
 	next, ok := s.NextDeadline()
 	assert.True(t, ok)
 	assert.Greater(t, next, int64(10_000), "no aging deadline left for requests already high")
+}
+
+// A tenant that is being served is not starving, so its backlog does not age
+// past the other tenants of its class (spec 9.3).
+func TestServedTenantDoesNotAge(t *testing.T) {
+	cfg := config(1, open(ta), open(tb))
+	cfg.AgingAfterMs = 1_000
+	s := New(cfg, 0)
+	for id := uint64(1); id <= 10; id++ {
+		s.Step(0, submit(id, ta, 4_096)) // one quantum each
+	}
+	// tenant-a runs one request every 600 ms, so it never waits 1 s unserved.
+	for id, now := uint64(1), int64(600); now <= 2_400; id, now = id+1, now+600 {
+		require.Equal(t, []uint64{id + 1}, ids(s.Step(now, Done{ID: id}), Dispatch))
+	}
+	s.Step(2_500, submit(100, tb, 4_096))
+	assert.Equal(t, []uint64{100}, ids(s.Step(3_000, Done{ID: 5}), Dispatch),
+		"tenant-a's head arrived 3 s ago, but tenant-a was served 600 ms ago: DRR gives tenant-b its turn")
+}
+
+// A tenant held back by its own max_concurrent is not starving either: its
+// aging starts again when it comes back under the limit (spec 9.3).
+func TestLimitedTenantDoesNotAge(t *testing.T) {
+	setup := func() *State {
+		a := open(ta)
+		a.MaxConcurrent = 1
+		cfg := config(2, a, open(tb))
+		cfg.AgingAfterMs = 1_000
+		s := New(cfg, 0)
+		s.Step(0, submit(1, ta, 1))      // runs
+		s.Step(0, submit(2, ta, 10_000)) // waits for tenant-a's own slot
+		s.Step(0, submit(3, tb, 1))      // runs
+		s.Step(4_500, submit(4, tb, 1))  // waits: the pool is full
+		return s
+	}
+
+	s := setup()
+	assert.Equal(t, []uint64{4}, ids(s.Step(5_000, Done{ID: 1}), Dispatch),
+		"request 2 waited 5 s, but only for tenant-a's own slot: DRR gives tenant-b its turn")
+
+	s = setup()
+	cfg := s.cfg
+	cfg.Tenants = slices.Clone(cfg.Tenants)
+	cfg.Tenants[0].MaxConcurrent = 2
+	s.Step(5_000, Configure{Config: cfg})
+	assert.Equal(t, []uint64{4}, ids(s.Step(5_000, Done{ID: 3}), Dispatch), "a higher limit also starts aging again")
 }
 
 // T3-09: the fifo policy ignores tenants, weights and classes (spec 9.5).

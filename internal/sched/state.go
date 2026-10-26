@@ -194,6 +194,10 @@ type queue struct {
 	t       *tenant
 	reqs    []*request
 	deficit int64
+	// since is the queue's last dispatch, or the last time its tenant came
+	// back under max_concurrent, whichever is later. Aging counts from it
+	// (spec 9.3).
+	since int64
 }
 
 // New returns a scheduler with cfg at time now.
@@ -245,11 +249,11 @@ func (s *State) NextDeadline() (int64, bool) {
 				continue
 			}
 			// Each queue is oldest first, so its head times out and ages first.
-			h := q.reqs[0]
-			consider(h.arrived + h.t.cfg.QueueTimeoutMs)
-			if s.cfg.AgingAfterMs > 0 && s.effectiveClass(h) < High {
-				steps := (s.now - h.arrived) / s.cfg.AgingAfterMs
-				consider(h.arrived + (steps+1)*s.cfg.AgingAfterMs)
+			consider(q.reqs[0].arrived + q.t.cfg.QueueTimeoutMs)
+			if s.cfg.AgingAfterMs > 0 && s.effectiveClass(q) < High {
+				from := agingFrom(q)
+				steps := (s.now - from) / s.cfg.AgingAfterMs
+				consider(from + (steps+1)*s.cfg.AgingAfterMs)
 			}
 		}
 	}
@@ -277,7 +281,11 @@ func (s *State) setTenant(tc TenantConfig) *tenant {
 	if t, ok := s.tenants[tc.ID]; ok {
 		t.bucket.SetPolicy(tc.Quota, s.now)
 		t.daily.Cap = tc.DailyCap
+		limited := atLimit(t)
 		t.cfg = tc
+		if limited && !atLimit(t) {
+			s.resumed(t)
+		}
 		return t
 	}
 	t := &tenant{cfg: tc, bucket: limiter.NewBucket(tc.Quota, s.now), daily: limiter.Daily{Cap: tc.DailyCap}}
@@ -344,9 +352,23 @@ func (s *State) finish(id uint64, actual int64) {
 	}
 	r.t.bucket.Settle(s.now, r.tokens, actual)
 	r.t.daily.Settle(s.now, r.arrived/limiter.DayMs, r.tokens, actual)
+	limited := atLimit(r.t)
 	r.t.running--
 	r.pool.running--
 	delete(s.reqs, id)
+	if limited && !atLimit(r.t) {
+		s.resumed(r.t)
+	}
+}
+
+// resumed restarts the aging of a tenant's queues when it comes back under
+// max_concurrent: it was not starving while its own limit held it back.
+func (s *State) resumed(t *tenant) {
+	for _, pid := range s.poolIDs {
+		if q := s.pools[pid].queues[t.cfg.ID]; q != nil {
+			q.since = s.now
+		}
+	}
 }
 
 // cancel removes a queued request with its whole reservation back, or ends a
@@ -399,14 +421,22 @@ func (s *State) dequeued(q *queue, r *request) {
 	}
 }
 
-// effectiveClass is a request's class after aging (spec 9.3).
-func (s *State) effectiveClass(r *request) Class {
-	c := r.t.cfg.Class
+// effectiveClass is the class of a queue's head request after aging (spec
+// 9.3): one class up per aging interval, at most to high. Aging measures how
+// long the tenant could have run and was not picked, so a tenant that is
+// being served, or is held back by its own max_concurrent, does not age past
+// the other tenants of its class.
+func (s *State) effectiveClass(q *queue) Class {
+	c := q.t.cfg.Class
 	if s.cfg.AgingAfterMs > 0 {
-		c += Class(min((s.now-r.arrived)/s.cfg.AgingAfterMs, int64(High)))
+		c += Class(min((s.now-agingFrom(q))/s.cfg.AgingAfterMs, int64(High)))
 	}
 	return min(c, High)
 }
+
+// agingFrom is when a queue's head started to age: its arrival or q.since,
+// whichever is later.
+func agingFrom(q *queue) int64 { return max(q.reqs[0].arrived, q.since) }
 
 func (p *poolState) queue(t *tenant) *queue {
 	q, ok := p.queues[t.cfg.ID]

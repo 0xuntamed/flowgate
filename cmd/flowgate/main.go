@@ -81,8 +81,8 @@ type options struct {
 
 	// Scheduler settings, until Phase 4's config snapshots (P3-Q4).
 	SchedPolicy     string        `env:"SCHED_POLICY" default:"drr" usage:"scheduling policy: drr, or fifo for the baseline (FR-SCH-12)"`
-	SchedQuantum    int64         `env:"SCHED_QUANTUM" default:"4096" usage:"DRR quantum, in tokens per unit of tenant weight"`
-	SchedAgingAfter time.Duration `env:"SCHED_AGING_AFTER" default:"10s" usage:"a queued request moves up one priority class per this much waiting; 0 turns aging off"`
+	SchedQuantum    int64         `env:"SCHED_QUANTUM" default:"256" usage:"DRR quantum, in tokens per unit of tenant weight; keep it near a typical request's reservation"`
+	SchedAgingAfter time.Duration `env:"SCHED_AGING_AFTER" default:"10s" usage:"a queued request moves up one priority class per this much time its tenant goes unserved; 0 turns aging off"`
 	PoolMaxInflight int           `env:"POOL_MAX_INFLIGHT" default:"512" usage:"requests the backend runs at once; more wait in their tenants' queues"`
 	AdmissionBuffer int           `env:"ADMISSION_BUFFER" default:"4096" usage:"events waiting for the admission loop before senders wait"`
 }

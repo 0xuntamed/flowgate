@@ -176,7 +176,7 @@ func startGateway(t *testing.T, backendURL string, opts ...gatewayOption) *gatew
 	up, err := NewUpstream(backendURL, "")
 	require.NoError(t, err)
 	s := gatewaySetup{cfg: testConfig(), up: up, dir: testDirectory(), sched: admission.Settings{
-		Policy: sched.DRR, QuantumTokens: 4096, AgingAfterMs: 10_000, PoolMaxInflight: 512, EventBuffer: 1024,
+		Policy: sched.DRR, QuantumTokens: 256, AgingAfterMs: 10_000, PoolMaxInflight: 512, EventBuffer: 1024,
 	}}
 	for _, o := range opts {
 		o(&s)
