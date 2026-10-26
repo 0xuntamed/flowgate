@@ -1,5 +1,6 @@
 """Check that the official OpenAI Python client works against Flowgate with
-only a base URL and key change (tests T1-11 and T2-18).
+only a base URL and key change (tests T1-11 and T2-18), and that a quota
+refusal reaches it as RateLimitError (T3-15).
 
 It first makes a tenant and key of its own through the admin API.
 
@@ -85,7 +86,21 @@ def main() -> int:
     else:
         raise AssertionError("a bad key must raise AuthenticationError")
 
-    print(f"ok: openai {openai.__version__}; models {models}; non-stream and stream gave 5 tokens each; bad key refused")
+    # A request its tenant's bucket can never hold: a 429, which the client
+    # raises as RateLimitError (T3-15).
+    status, quota = admin(base, "PUT", f"/tenants/{tenant['id']}/quota", {"tokens_per_minute": 6000, "burst_tokens": 100})
+    assert status == 200, quota
+    try:
+        client.chat.completions.create(model="chat-large", messages=messages, max_tokens=500)
+    except openai.RateLimitError as e:
+        assert e.code == "request_exceeds_quota_capacity", e
+    else:
+        raise AssertionError("a request over the quota must raise RateLimitError")
+
+    print(
+        f"ok: openai {openai.__version__}; models {models}; non-stream and stream gave 5 tokens each; "
+        "bad key refused; over-quota request raised RateLimitError"
+    )
     return 0
 
 

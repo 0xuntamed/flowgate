@@ -92,7 +92,7 @@ func TestStack(t *testing.T) {
 
 	// Set up a tenant of its own through the admin API. The alias and price
 	// may exist from an earlier run.
-	var key, tenantName string
+	var key, tenantName, tenantID string
 	t.Run("admin API sets up a tenant", func(t *testing.T) {
 		status, body, _ := call(t, "POST", gateway+"/admin/v1/model-aliases", adminKey, `{"name":"chat-large","backend_model":"model-v1"}`)
 		require.Contains(t, []int{http.StatusCreated, http.StatusConflict}, status, body)
@@ -102,7 +102,8 @@ func TestStack(t *testing.T) {
 		tenantName = fmt.Sprintf("smoke-%d", time.Now().UnixNano())
 		status, body, _ = call(t, "POST", gateway+"/admin/v1/tenants", adminKey, `{"name":"`+tenantName+`"}`)
 		require.Equal(t, http.StatusCreated, status, body)
-		status, body, _ = call(t, "POST", gateway+"/admin/v1/tenants/"+gjson.Get(body, "id").Str+"/keys", adminKey, `{"name":"smoke"}`)
+		tenantID = gjson.Get(body, "id").Str
+		status, body, _ = call(t, "POST", gateway+"/admin/v1/tenants/"+tenantID+"/keys", adminKey, `{"name":"smoke"}`)
 		require.Equal(t, http.StatusCreated, status, body)
 		key = gjson.Get(body, "key").Str
 	})
@@ -134,6 +135,20 @@ func TestStack(t *testing.T) {
 			status, body, _ := call(t, "GET", gateway+"/admin/v1/usage?group_by=tenant&tenant="+tenantName, adminKey, "")
 			return status == http.StatusOK && gjson.Get(body, "data.0.requests").Int() == 2 // the stream and /v1/models
 		}, 10*time.Second, 200*time.Millisecond)
+	})
+
+	t.Run("gateway enforces quotas", func(t *testing.T) {
+		status, body, _ := call(t, "PUT", gateway+"/admin/v1/tenants/"+tenantID+"/quota", adminKey, `{"tokens_per_minute":6000,"burst_tokens":100}`)
+		require.Equal(t, http.StatusOK, status, body)
+		status, body, hdr := call(t, "POST", gateway+"/v1/chat/completions", key,
+			`{"model":"chat-large","messages":[{"role":"user","content":"smoke"}],"max_tokens":500}`)
+		assert.Equal(t, http.StatusTooManyRequests, status, body)
+		assert.Equal(t, "request_exceeds_quota_capacity", gjson.Get(body, "error.code").Str)
+		assert.NotEmpty(t, hdr.Get("X-Flowgate-Queue-Ms"))
+		status, body, _ = call(t, "GET", gateway+"/metrics", "", "")
+		require.Equal(t, http.StatusOK, status)
+		assert.Contains(t, body, `flowgate_inflight{pool="static"}`, "the scheduler's metrics are served")
+		assert.Contains(t, body, `flowgate_quota_rejections_total{code="request_exceeds_quota_capacity",tenant="`+tenantName+`"} 1`)
 	})
 
 	t.Run("prometheus scrapes every target", func(t *testing.T) {
